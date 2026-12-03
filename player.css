@@ -1,0 +1,6 @@
+html[data-tongmu-embedded] #bilibili-player video {
+  object-fit: contain !important;
+}
+
+[data-tongmu-cursor="idle"], [data-tongmu-cursor="idle"] * { cursor: none !important; }
+[data-tongmu-cursor="drag"], [data-tongmu-cursor="drag"] * { cursor: move !important; }
