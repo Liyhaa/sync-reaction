@@ -24,6 +24,7 @@
   let forceMute = false;
   let viewing;
   let viewObserver;
+  let cropPicture;
   const advanceRevision = event => {
     revision++;
     if (event?.type === "seeking") seekCount++;
@@ -70,12 +71,15 @@
     const metadata = loadedParts.get(video);
     if (metadata && (metadata.part !== currentPart() || metadata.source !== video.currentSrc)) return;
     window.parent.postMessage({ channel: "tongmu-player-size", href: location.href,
-      width: video.videoWidth, height: video.videoHeight }, parentOrigin);
+      width: video.videoWidth, height: video.videoHeight,
+      pictureReady: video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA }, parentOrigin);
   }
 
-  document.addEventListener("resize", ({ target }) => {
-    if (target instanceof HTMLVideoElement && target === currentVideo()) publishVideoSize(target);
-  }, true);
+  for (const event of ["resize", "loadeddata"]) {
+    document.addEventListener(event, ({ target }) => {
+      if (target instanceof HTMLVideoElement && target === currentVideo()) publishVideoSize(target);
+    }, true);
+  }
 
   function setMute(muted, video) {
     forceMute = muted === true;
@@ -403,7 +407,35 @@
     }
   }
 
+  async function readCropPicture({ rect, previous }) {
+    const video = currentVideo();
+    if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.seeking) return {};
+    const href = location.href;
+    const { videoWidth: width, videoHeight: height, currentTime: time, currentSrc: src, paused } = video;
+    if (!width || !height) return {};
+    if (!(Array.isArray(rect) && rect.length === 4 && rect.every(Number.isFinite))) return {};
+    const [left, top, right, bottom] = rect;
+    const x = Math.min(width - 1, Math.max(0, Math.floor(left * width)));
+    const y = Math.min(height - 1, Math.max(0, Math.floor(top * height)));
+    const w = Math.max(1, Math.min(width, Math.ceil(right * width)) - x);
+    const h = Math.max(1, Math.min(height, Math.ceil(bottom * height)) - y);
+    const area = [x / width, y / height, w / width, h / height];
+    const key = area.join(",");
+    if (previous && previous === cropPicture?.id && cropPicture.video === video &&
+        cropPicture.src === src && cropPicture.time === time && cropPicture.key === key) return { paused, unchanged: true };
+    const scale = Math.min(1, 1280 / Math.max(w, h));
+    const bitmap = await createImageBitmap(video, x, y, w, h, {
+      resizeWidth: Math.max(1, Math.round(w * scale)),
+      resizeHeight: Math.max(1, Math.round(h * scale)),
+      resizeQuality: "medium"
+    });
+    const id = crypto.randomUUID();
+    cropPicture = { id, video, src, time, key };
+    return { bitmap, id, href, width, height, area, paused };
+  }
+
   async function command(data) {
+    if (data.command === "crop-picture") return readCropPicture(data);
     if (data.command === "state") return getState(data);
     if (data.command === "cancel-follow") {
       if (followTask?.token === data.followToken) followTask.cancelled = true;
@@ -510,6 +542,7 @@
     } catch (error) {
       response.error = error.name === "NotAllowedError" ? "请先在该播放器中手动点击播放" : error.message;
     }
-    window.parent.postMessage(response, parentOrigin);
+    const bitmap = response.result?.bitmap;
+    window.parent.postMessage(response, parentOrigin, bitmap ? [bitmap] : []);
   });
 })();

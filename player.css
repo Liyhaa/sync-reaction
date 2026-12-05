@@ -4,3 +4,12 @@ html[data-tongmu-embedded] #bilibili-player video {
 
 [data-tongmu-cursor="idle"], [data-tongmu-cursor="idle"] * { cursor: none !important; }
 [data-tongmu-cursor="drag"], [data-tongmu-cursor="drag"] * { cursor: move !important; }
+
+@media (hover: hover) {
+  html[data-tongmu-free-layout] #bilibili-player:not(.mode-fullscreen)
+    .bpx-player-video-area:is(:not(:hover), [data-tongmu-cursor="idle"])
+    .bpx-player-control-wrap:not(:has(:focus-visible)) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}

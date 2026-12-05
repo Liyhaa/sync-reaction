@@ -11,6 +11,8 @@
   let suppressClick = false;
   let idleTimer;
   let idleArea;
+  let hoverFrame;
+  let hoverPosition;
 
   function post(type, data = {}) {
     window.parent.postMessage({ channel: "tongmu-free-layout", type, ...data }, parentOrigin);
@@ -20,6 +22,16 @@
     post("position", { pointerId: event.pointerId, x: event.screenX, y: event.screenY, held });
   }
 
+  function reportHover(event) {
+    if (event.pointerType !== "mouse" || document.fullscreenElement) return;
+    hoverPosition = { x: event.clientX, y: event.clientY };
+    if (hoverFrame !== undefined) return;
+    hoverFrame = requestAnimationFrame(() => {
+      hoverFrame = undefined;
+      post("hover", hoverPosition);
+    });
+  }
+
   function videoArea(target) {
     if (!(target instanceof Element) || target.closest(PLAYER_CONTROLS)) return;
     return target.closest("#bilibili-player .bpx-player-video-area");
@@ -27,8 +39,10 @@
 
   function showCursor() {
     clearTimeout(idleTimer);
-    idleArea?.removeAttribute("data-tongmu-cursor");
+    if (!idleArea) return;
+    idleArea.removeAttribute("data-tongmu-cursor");
     idleArea = undefined;
+    post("cursor", { idle: false });
   }
 
   function hideCursorAfterDelay(area) {
@@ -37,6 +51,7 @@
       if (videoArea(hovered) !== area) return;
       idleArea = area;
       idleArea.setAttribute("data-tongmu-cursor", "idle");
+      post("cursor", { idle: true });
     }, CURSOR_IDLE_MS);
   }
 
@@ -75,6 +90,7 @@
       return;
     }
     enabled = data.enabled === true;
+    document.documentElement?.toggleAttribute("data-tongmu-free-layout", enabled);
     if (!enabled) {
       finishPress();
       showCursor();
@@ -98,7 +114,9 @@
     post("press", { id, pointerId, x, y, threshold: DRAG_THRESHOLD });
   }, true);
 
+  window.addEventListener("pointerover", reportHover, true);
   window.addEventListener("pointermove", event => {
+    reportHover(event);
     if (!enabled || document.fullscreenElement || event.pointerType !== "mouse") return;
     if (press?.pointerId !== event.pointerId) {
       if (event.buttons & 1) reportPosition(event, true);
@@ -140,7 +158,11 @@
     }, true);
   }
   window.addEventListener("pointerout", event => {
-    if (!event.relatedTarget) showCursor();
+    if (event.relatedTarget) return;
+    cancelAnimationFrame(hoverFrame);
+    hoverFrame = undefined;
+    if (event.pointerType === "mouse") post("leave");
+    showCursor();
   }, true);
   window.addEventListener("blur", () => {
     finishPress();

@@ -5,12 +5,16 @@ import { createContinuousSync } from "./continuous-sync.js";
 import { createAudioMonitor } from "./audio-monitor.js";
 import { createSpeakerMix } from "./speaker-mix.js";
 import { createFreeLayout } from "./free-layout.js";
+import { createCropLayout } from "./crop-layout.js";
 
 const SAVED_KEY = "tongmu.workspace.v1";
 const PLAYER_ORIGIN = "https://www.bilibili.com";
 const MAX_CARDS = 4;
 const MANUAL_REFERENCE_CONTEXT = 21;
+const CORNER_REVEAL_WIDTH = 224;
+const CORNER_REVEAL_HEIGHT = 144;
 const grid = document.querySelector("#grid");
+const cornerControls = document.querySelector(".corner-controls");
 const input = document.querySelector("#source");
 const quickAdd = document.querySelector("#quick-add");
 const quickInput = document.querySelector("#quick-source");
@@ -32,6 +36,13 @@ const addButton = document.querySelector("#add-form button");
 const cards = [];
 const freeLayout = createFreeLayout(grid, cards, save,
   (card, id, dragged) => postFreePlayer(card, { type: "end", id, dragged }));
+const cropLayout = createCropLayout(grid, cards, {
+  requestPicture: requestCropPicture,
+  changed() {
+    update();
+    save();
+  }
+});
 const currentTab = chrome.tabs.getCurrent();
 const pending = new Map();
 const changedParts = new Map();
@@ -48,6 +59,38 @@ let busy = false;
 let toastTimer;
 let partSyncTimer;
 let restoreWindowState = "normal";
+let cornerPointerCard;
+
+function trackCornerPointer(x, y, card) {
+  if (cornerPointerCard !== card) {
+    cornerPointerCard?.element.removeAttribute("data-free-pointer");
+    cornerPointerCard = card;
+    card?.element.setAttribute("data-free-pointer", "");
+  }
+  const left = Math.max(0, innerWidth - Math.max(CORNER_REVEAL_WIDTH, cornerControls.offsetWidth + 16));
+  const top = Math.max(0, innerHeight - CORNER_REVEAL_HEIGHT);
+  const near = x >= left && y >= top && x < innerWidth && y < innerHeight;
+  cornerControls.toggleAttribute("data-near", near);
+  if (card?.source.kind === "web") {
+    // The probe only covers the region the pointer has yet to enter, so ordinary input reaches the iframe.
+    const frame = card.frame.getBoundingClientRect();
+    const probeX = Math.max(0, Math.min(left - frame.left, frame.width));
+    const probeY = Math.max(0, Math.min(top - frame.top, frame.height));
+    card.element.style.setProperty("--probe-x", `${probeX}px`);
+    card.element.style.setProperty("--probe-y", `${probeY}px`);
+    card.element.toggleAttribute("data-corner-near", near);
+  }
+}
+
+window.addEventListener("pointermove", event => {
+  if (event.pointerType !== "mouse") return;
+  const element = event.target.closest?.(".card");
+  const card = element ? cards.find(item => item.element === element) : undefined;
+  element?.removeAttribute("data-free-cursor-idle");
+  trackCornerPointer(event.clientX, event.clientY, card);
+}, { passive: true });
+document.documentElement.addEventListener("pointerleave", () => trackCornerPointer(-1, -1));
+window.addEventListener("resize", () => trackCornerPointer(-1, -1));
 
 function notice(text, tone = "") {
   feedback.textContent = text;
@@ -97,7 +140,8 @@ function save() {
     reference: cards.findIndex(card => card.id === referenceId),
     focus: cards.findIndex(card => card.id === focusId),
     layout,
-    free: freeLayout.settings()
+    free: freeLayout.settings(),
+    crop: cropLayout.settings()
   }));
 }
 
@@ -134,16 +178,17 @@ function startMergedDanmaku(session) {
 }
 
 function refreshMergedDanmaku(reattach = false) {
-  const live = layout === "focus";
+  const cropBase = layout === "crop" ? cropLayout.readyBase() : undefined;
+  const live = layout === "focus" || !!cropBase;
   mergeStatus.hidden = !live;
-  const focus = live ? biliCards().find(card => card.id === focusId) : undefined;
+  const focus = cropBase || (layout === "focus" ? biliCards().find(card => card.id === focusId) : undefined);
   const mapping = focus && timelineResults.get(focus);
   let sources = [];
   let matchedSources = 0;
   if (mapping && mapping.key === sourceKey(focus.source) && !follower.isWaiting(focus)) {
     const pools = new Map([[mapping.cid, { ...mapping, card: focus }]]);
     matchedSources = 1;
-    const previews = cards.filter(card => card !== focus);
+    const previews = cropBase ? cropLayout.followers() : cards.filter(card => card !== focus);
     for (const [index, card] of previews.entries()) {
       if (card.source.kind !== "bili" || follower.isWaiting(card)) continue;
       const result = timelineResults.get(card);
@@ -165,7 +210,7 @@ function refreshMergedDanmaku(reattach = false) {
   if (!signature) {
     if (!focus) showMergeStatus("聚焦 B 站视频后可合并弹幕。");
     else if (matchedSources > 1) showMergeStatus("当前已同步的视频共用同一个弹幕池。");
-    else showMergeStatus("同步主画面和另一条 B 站视频后即可合并弹幕。");
+    else showMergeStatus(cropBase ? "同步基底和另一条 B 站视频后即可合并弹幕。" : "同步主画面和另一条 B 站视频后即可合并弹幕。");
     return;
   }
   mergeSession = { focus, sources, signature, token: crypto.randomUUID() };
@@ -198,6 +243,12 @@ function update() {
   grid.dataset.count = cards.length;
   grid.dataset.rows = cards.length >= 3 ? "2" : "1";
   grid.dataset.layout = layout;
+  cropLayout.update(layout === "crop");
+  const cropBase = layout === "crop" ? cropLayout.base() : undefined;
+  const floatingBase = cropLayout.readyBase();
+  freeLayout.setCropBase(floatingBase, cropLayout.baseWindow());
+  const cropLayers = ["select", "complete"].includes(grid.dataset.cropPhase);
+  if (cropBase) selectReference(cropBase);
   for (const button of layoutButtons) button.setAttribute("aria-pressed", button.dataset.layout === layout);
   document.querySelector("#count").textContent = `${cards.length} / ${MAX_CARDS}`;
   addButton.disabled = cards.length >= MAX_CARDS;
@@ -210,7 +261,7 @@ function update() {
     const reference = card.track.querySelector(".reference");
     reference.textContent = selected ? "基准视频" : "设为基准";
     reference.setAttribute("aria-pressed", selected);
-    reference.disabled = busy;
+    reference.disabled = busy || (!!cropBase && card !== cropBase);
     card.track.querySelector(".parts").disabled = busy;
   }
   for (const card of cards) {
@@ -220,12 +271,16 @@ function update() {
     card.closeButton.disabled = busy;
     card.element.querySelector(".focus-card").hidden = layout !== "focus" || focused;
     const freeControls = card.element.querySelector(".free-controls");
-    const hideFreeControls = layout !== "free";
+    const hideFreeControls = layout !== "free" && card !== floatingBase;
+    card.element.toggleAttribute("data-floating-window", !hideFreeControls);
     if (freeControls.hidden !== hideFreeControls) {
       freeControls.hidden = hideFreeControls;
+      delete card.element.dataset.freeCursorIdle;
       if (card.source.kind === "bili") configureFreePlayer(card);
     }
-    card.frame.inert = layout === "focus" && !focused;
+    const interactiveCropCard = layout === "crop" && cropLayout.interactive(card);
+    card.element.inert = cropLayers && !interactiveCropCard;
+    card.frame.inert = layout === "crop" ? !interactiveCropCard : layout === "focus" && !focused;
   }
   freeLayout.update();
   syncButton.disabled = !continuousEnabled && (busy || videos.length < 2);
@@ -235,7 +290,8 @@ function update() {
   rematchButton.disabled = busy || videos.length < 2;
   rematchButton.setAttribute("aria-busy", busy);
   grid.querySelectorAll(".empty").forEach(element => element.remove());
-  if (cards.length === 0 || (layout === "grid" && cards.length === 3)) {
+  const parallel = layout === "grid" || ["base", "restoring", "unavailable"].includes(grid.dataset.cropPhase);
+  if (cards.length === 0 || (parallel && cards.length === 3)) {
     const empty = document.querySelector("#empty-card").content.firstElementChild.cloneNode(true);
     if (!cards.length) empty.querySelector(".empty-label").textContent = "添加视频后开始播放";
     else empty.classList.add("blank");
@@ -249,7 +305,19 @@ window.addEventListener("message", event => {
   if (event.origin !== PLAYER_ORIGIN) return;
   if (data?.channel === "tongmu-free-layout") {
     const card = biliCards().find(candidate => candidate.frame.contentWindow === event.source);
-    if (card) freeLayout.playerInteraction(card, data);
+    if (!card) return;
+    if (data.type === "hover" && Number.isFinite(data.x) && Number.isFinite(data.y)) {
+      const box = card.frame.getBoundingClientRect();
+      trackCornerPointer(box.left + data.x, box.top + data.y, card);
+    } else if (data.type === "leave") {
+      if (cornerPointerCard === card) trackCornerPointer(-1, -1);
+    } else if (data.type === "cursor") {
+      const idle = card.element.hasAttribute("data-floating-window") && data.idle === true;
+      card.element.toggleAttribute("data-free-cursor-idle", idle);
+      if (idle && cornerPointerCard === card) cornerControls.removeAttribute("data-near");
+    } else {
+      freeLayout.playerInteraction(card, data);
+    }
     return;
   }
   if (data?.channel === "tongmu-danmaku-request") {
@@ -289,7 +357,10 @@ window.addEventListener("message", event => {
   }
   if (data?.channel !== "tongmu-player-response") return;
   const request = pending.get(data.id);
-  if (!request || request.frame !== event.source) return;
+  if (!request || request.frame !== event.source) {
+    if (data.result?.bitmap instanceof ImageBitmap) data.result.bitmap.close();
+    return;
+  }
   request.finish(data.error ? new Error(data.error) : null, data.result);
 });
 
@@ -304,7 +375,7 @@ function send(card, command, args = {}, channel = "tongmu-player") {
       if (error) reject(error);
       else resolve(result);
     };
-    const timeout = args.monitor ? 600 : channel === "tongmu-danmaku" ? 8500 :
+    const timeout = command === "crop-picture" ? 1100 : args.monitor ? 600 : channel === "tongmu-danmaku" ? 8500 :
       command === "seek" || command === "follow" || (command === "audio-adjust" && args.jump) ? 9400 :
       command === "play" || command === "transport" ? 7000 :
       command === "audio-adjust" ? Math.max(2600, args.adjustmentMs + 750) : 2600;
@@ -312,6 +383,17 @@ function send(card, command, args = {}, channel = "tongmu-player") {
     pending.set(id, { frame, finish });
     frame.postMessage({ ...args, channel, id, command }, PLAYER_ORIGIN);
   });
+}
+
+async function requestCropPicture(card, input) {
+  const picture = await send(card, "crop-picture", input);
+  if (!picture?.bitmap) return picture;
+  try {
+    const source = parseSource(picture.href);
+    if (source.kind === "bili" && sourceKey(source) === sourceKey(card.source)) return picture;
+  } catch { /* The iframe can change pages while composing a picture. */ }
+  picture.bitmap.close();
+  return {};
 }
 
 function metadata(card, signal, source = card.source) {
@@ -323,6 +405,7 @@ function metadata(card, signal, source = card.source) {
     card.track.querySelector("h3").textContent = video.title;
     card.track.querySelector("h3").title = video.title;
     card.frame.title = video.title;
+    card.element.querySelector(".crop-base-choice").setAttribute("aria-label", `将 ${video.title} 设为基底`);
     card.closeButton.setAttribute("aria-label", `关闭 ${video.title}`);
     card.element.querySelector(".focus-card").setAttribute("aria-label", `放大 ${video.title}`);
     card.element.querySelector(".free-controls").setAttribute("aria-label", `窗口操作 ${video.title}`);
@@ -348,10 +431,12 @@ function refreshMetadata(card) {
 }
 
 function setSource(card, source) {
+  if (sourceKey(card.source) !== sourceKey(source)) card.pictureReady = false;
   card.source = source;
   card.track.querySelector(".external").href = source.href;
   refreshMetadata(card);
-  refreshMergedDanmaku();
+  if (layout === "crop") update();
+  else refreshMergedDanmaku();
   save();
 }
 
@@ -360,7 +445,7 @@ function postFreePlayer(card, data) {
 }
 
 function configureFreePlayer(card) {
-  postFreePlayer(card, { enabled: layout === "free" });
+  postFreePlayer(card, { enabled: layout === "free" || card === cropLayout.readyBase() });
 }
 
 function configurePlayer(card) {
@@ -368,7 +453,7 @@ function configurePlayer(card) {
   return send(card, "configure", { playerView: card.playerView, muted: card.muted });
 }
 
-function updateVideoRatio(card, { href, width, height }) {
+function updateVideoRatio(card, { href, width, height, pictureReady }) {
   if (typeof href !== "string" || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
       width <= 0 || height <= 0) return;
   let source;
@@ -382,10 +467,15 @@ function updateVideoRatio(card, { href, width, height }) {
   const id = source.idParams.bvid || source.idParams.aid;
   const resolvedBvid = card.videoSource === card.source.href ? card.video?.bvid : undefined;
   if (id !== (card.source.idParams.bvid || card.source.idParams.aid) && id !== resolvedBvid) return;
+  const firstPicture = pictureReady === true && !card.pictureReady;
+  if (firstPicture) card.pictureReady = true;
   const ratio = width / height;
-  if (card.videoRatio !== ratio) {
-    card.videoRatio = ratio;
+  const ratioChanged = card.videoRatio !== ratio;
+  if (ratioChanged) card.videoRatio = ratio;
+  if (firstPicture && grid.dataset.cropPhase === "restoring") update();
+  else if (ratioChanged) {
     freeLayout.update();
+    cropLayout.resize();
   }
 }
 
@@ -397,6 +487,12 @@ function schedulePartSync(card) {
     partSyncTimer = undefined;
     runPartSync();
   }, 1000);
+}
+
+function selectReference(card) {
+  if (referenceId === card.id) return;
+  referenceId = card.id;
+  if (continuousEnabled) schedulePartSync(card);
 }
 
 function runPartSync() {
@@ -423,7 +519,7 @@ function updatePlayerPage(card, href) {
       if (!busy) setState(card, "");
     }
     configurePlayer(card).catch(() => {});
-    if (card.id === focusId) refreshMergedDanmaku(true);
+    if (card.id === focusId || card === cropLayout.readyBase()) refreshMergedDanmaku(true);
   } catch { /* Ignore iframe navigation away from a supported video page. */ }
 }
 
@@ -436,7 +532,15 @@ function add(source, freeSettings) {
   const card = { id: crypto.randomUUID(), source, element, track, frame, closeButton, muted: false, playerView: true };
   closeButton.setAttribute("aria-label", `关闭 ${source.title}`);
   freeLayout.attach(card, freeSettings);
+  cropLayout.attach(card, element.querySelector(".crop-base-choice"));
   const isBili = source.kind === "bili";
+  const hoverProbe = element.querySelector(".web-hover-probe");
+  if (!isBili) {
+    hoverProbe.hidden = false;
+    hoverProbe.addEventListener("pointerenter", event => {
+      if (event.pointerType === "mouse") trackCornerPointer(event.clientX, event.clientY, card);
+    }, { passive: true });
+  }
   frame.title = source.title;
   track.querySelector("h3").textContent = source.title;
   track.querySelector(".external").href = source.href;
@@ -457,7 +561,9 @@ function add(source, freeSettings) {
   function close() {
     const index = cards.indexOf(card);
     const restoreFocus = document.activeElement === closeButton;
+    if (cornerPointerCard === card) trackCornerPointer(-1, -1);
     cards.splice(index, 1);
+    cropLayout.sourceListChanged();
     changedParts.delete(card);
     card.lifecycle.abort();
     element.remove();
@@ -474,9 +580,10 @@ function add(source, freeSettings) {
   card.lifecycle = new AbortController();
   if (isBili) {
     frame.addEventListener("load", () => {
+      delete card.element.dataset.freeCursorIdle;
       freeLayout.playerReloaded(card);
       configurePlayer(card).catch(() => {});
-      if (card.id === focusId) refreshMergedDanmaku(true);
+      if (card.id === focusId || card === cropLayout.readyBase()) refreshMergedDanmaku(true);
     });
     referenceId ??= card.id;
     const view = track.querySelector(".page-view");
@@ -508,8 +615,7 @@ function add(source, freeSettings) {
     });
     track.querySelector(".reference").addEventListener("click", () => {
       if (referenceId === card.id) return;
-      referenceId = card.id;
-      if (continuousEnabled) schedulePartSync(card);
+      selectReference(card);
       update();
       save();
     });
@@ -532,6 +638,7 @@ function add(source, freeSettings) {
     setState(card, "若网页禁止嵌入，可用右上角打开原网页");
   }
   cards.push(card);
+  cropLayout.sourceListChanged();
   grid.append(element);
   tracks.append(track);
   update();
@@ -972,19 +1079,21 @@ window.addEventListener("resize", () => {
 for (const button of layoutButtons) {
   button.addEventListener("click", () => {
     layout = button.dataset.layout;
+    if (layout === "crop" && !controls.hidden) showControls(false);
     update();
     save();
   });
 }
 try {
   const saved = JSON.parse(localStorage.getItem(SAVED_KEY) || "{}");
-  layout = ["focus", "free"].includes(saved.layout) ? saved.layout : "grid";
   for (const [index, source] of (saved.sources || []).slice(0, MAX_CARDS).entries()) {
     try { add(parseSource(source), saved.free?.[index]); } catch { /* Skip invalid saved addresses. */ }
   }
   const previous = cards[saved.reference];
   if (previous?.source.kind === "bili") referenceId = previous.id;
   focusId = cards[saved.focus]?.id || focusId;
+  cropLayout.restore(saved.crop, saved.layout === "crop");
+  layout = ["focus", "free", "crop"].includes(saved.layout) ? saved.layout : "grid";
 } catch { /* Start with an empty workspace if saved data cannot be read. */ }
 update();
 showControls(cards.length === 0);

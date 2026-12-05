@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "同幕 · B站 Reaction 同步器",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "在同一页面观看多个 B 站 Reaction 视频，并按共同音频对齐播放进度。",
   "minimum_chrome_version": "120",
   "action": {
