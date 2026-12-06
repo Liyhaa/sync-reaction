@@ -73,6 +73,7 @@ a { color: inherit; text-decoration: none; }
 .card { min-width: 0; min-height: 0; }
 .screen { position: relative; width: 100%; height: 100%; overflow: hidden; background: #000; }
 .screen iframe { width: 100%; height: 100%; display: block; border: 0; }
+.screen .reopen-file { position: absolute; z-index: 1; top: 50%; left: 50%; transform: translate(-50%, -50%); }
 .web-hover-probe { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
 @media (hover: hover) {
   .web-hover-probe { pointer-events: auto; }
@@ -117,12 +118,19 @@ a { color: inherit; text-decoration: none; }
 .free-maximize[aria-pressed="true"] .maximize-icon,
 .grid[data-layout="free"] .card[data-free-maximized] :is(.free-move, .resize-corner) { display: none; }
 @media (hover: hover) {
+  /* An iframe can receive the pointer before Chrome clears :hover on the previous window. */
+  .grid:has(.card[data-free-pointer]) :is(.card:not([data-free-pointer], [data-free-gesture]), .crop-tile):not(:has(:focus-visible)) .window-close,
+  .card:not([data-free-gesture], :has(:focus-visible)):is(:not(:hover, [data-free-pointer]), [data-free-cursor-idle]) .window-close,
+  .crop-tile:not(:hover, :has(:focus-visible)) .window-close {
+    opacity: 0;
+    pointer-events: none;
+  }
   .card[data-floating-window]:not([data-free-gesture], :has(:focus-visible)):is(:not(:hover, [data-free-pointer]), [data-free-cursor-idle])
-    :is(.free-controls > *, .window-close) {
+    .free-controls > * {
     opacity: 0;
   }
   .card[data-floating-window][data-free-cursor-idle]:not([data-free-gesture], :has(:focus-visible))
-    :is(.free-controls > *, .window-close) {
+    .free-controls > * {
     pointer-events: none;
   }
 }
@@ -260,7 +268,7 @@ a { color: inherit; text-decoration: none; }
 }
 .grid[data-crop-phase="restoring"] + #crop-status { top: 3px; }
 @media (hover: hover) {
-  .crop-tile:not(:hover):not(:focus-within) :is(.window-close, .resize-corner) { opacity: 0; }
+  .crop-tile:not(:hover):not(:focus-within) .resize-corner { opacity: 0; }
 }
 .empty { display: grid; place-items: center; color: #a9b3c5; background: #000; font-size: 14px; }
 
@@ -314,8 +322,8 @@ a { color: inherit; text-decoration: none; }
 }
 .corner-controls .icon-button:focus-visible { outline: none; }
 .corner-controls .icon-button:focus-visible > * { filter: drop-shadow(0 0 3px var(--icon-pink)); }
-:is(.corner-controls .icon-button, :where(.grid:not([data-layout="free"])) .window-close) { isolation: isolate; }
-:is(.corner-controls .icon-button, :where(.grid:not([data-layout="free"])) .window-close)::before {
+.corner-controls .icon-button { isolation: isolate; }
+.corner-controls .icon-button::before {
   content: "";
   position: absolute;
   z-index: -1;
@@ -325,18 +333,12 @@ a { color: inherit; text-decoration: none; }
   background: var(--floating-button-bg);
   pointer-events: none;
 }
-:is(.corner-controls .icon-button, :where(.grid:not([data-layout="free"])) .window-close):not(:disabled):hover::before {
+.corner-controls .icon-button:not(:disabled):hover::before {
   background: #282f40f2;
   border-color: #e6edff80;
 }
 .corner-controls .icon-button:is([aria-pressed="true"], [aria-expanded="true"], [aria-busy="true"])::before {
   border-color: #fb7299a6;
-}
-.grid[data-layout="crop"] .card[data-floating-window] .window-close::before { content: none; }
-@media (hover: hover) {
-  .grid:not([data-layout="free"]) .card:not(:hover, [data-free-pointer], :has(:focus-visible)) .window-close::before {
-    opacity: 0;
-  }
 }
 #sync[aria-busy="true"] { cursor: progress; }
 .sync-icon { position: relative; width: 18px; height: 18px; }
@@ -394,6 +396,8 @@ a { color: inherit; text-decoration: none; }
 }
 .quick-add:popover-open { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; }
 .quick-add .feedback { grid-column: 1 / -1; }
+.quick-add .local-file-button { grid-column: 1 / -1; justify-self: start; }
+.local-file-button { white-space: nowrap; }
 .source-input {
   flex: 1;
   min-width: 0;

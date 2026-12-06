@@ -4,7 +4,7 @@
 
   const CURSOR_IDLE_MS = 2000;
   const DRAG_THRESHOLD = 6;
-  const PLAYER_CONTROLS = ".bpx-player-control-wrap, .bpx-player-contextmenu, button, a, input, select, textarea, label, [role=button], [role=slider], [contenteditable]";
+  const { kind, dragSurface, controls } = globalThis.tongmuPlayerProfile;
   let enabled = false;
   let press;
   let pressSequence = 0;
@@ -13,6 +13,7 @@
   let idleArea;
   let hoverFrame;
   let hoverPosition;
+  let lastPointerY;
 
   function post(type, data = {}) {
     window.parent.postMessage({ channel: "tongmu-free-layout", type, ...data }, parentOrigin);
@@ -24,6 +25,7 @@
 
   function reportHover(event) {
     if (event.pointerType !== "mouse" || document.fullscreenElement) return;
+    lastPointerY = event.clientY;
     hoverPosition = { x: event.clientX, y: event.clientY };
     if (hoverFrame !== undefined) return;
     hoverFrame = requestAnimationFrame(() => {
@@ -32,9 +34,11 @@
     });
   }
 
-  function videoArea(target) {
-    if (!(target instanceof Element) || target.closest(PLAYER_CONTROLS)) return;
-    return target.closest("#bilibili-player .bpx-player-video-area");
+  function videoArea(target, y = lastPointerY) {
+    if (!(target instanceof Element) || target.closest(controls)) return;
+    const area = target.closest(dragSurface);
+    if (area && kind === "local" && y >= area.getBoundingClientRect().bottom - 48) return;
+    return area;
   }
 
   function showCursor() {
@@ -106,7 +110,7 @@
     finishPress();
     showCursor();
     const { target, pointerId, screenX: x, screenY: y } = event;
-    const area = videoArea(target);
+    const area = videoArea(target, event.clientY);
     if (!area) return;
     target.setPointerCapture(pointerId);
     const id = ++pressSequence;

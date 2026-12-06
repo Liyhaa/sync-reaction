@@ -3,14 +3,17 @@
   if (window === window.parent || location.ancestorOrigins[0] !== parentOrigin) return;
 
   const documentId = crypto.randomUUID();
-  const playerRoot = () => document.querySelector("#bilibili-player");
+  const { kind, root: playerRoot, title, setPlayerView, onUnavailable } = globalThis.tongmuPlayerProfile;
+  const local = kind === "local";
+  const youtube = kind === "youtube";
+  const live = kind === "bili-live";
   const loadedParts = new WeakMap();
   const currentPart = () => Number(new URL(location.href).searchParams.get("p")) || 1;
   let reportedPart = currentPart();
 
   function currentVideo() {
     return [...(playerRoot()?.querySelectorAll("video") || [])]
-      .filter(video => Number.isFinite(video.duration) && video.duration > 0)
+      .filter(video => (live || Number.isFinite(video.duration)) && video.duration > 0)
       .sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0];
   }
 
@@ -25,6 +28,9 @@
   let viewing;
   let viewObserver;
   let cropPicture;
+  let localUrl;
+  let recentAudio = [];
+  let historyEnd;
   const advanceRevision = event => {
     revision++;
     if (event?.type === "seeking") seekCount++;
@@ -32,14 +38,11 @@
   const revisionEvents = ["seeking", "pause", "play", "ratechange", "emptied"];
 
   function applyView() {
-    const root = playerRoot();
-    const toggle = root?.querySelector(".bpx-player-ctrl-web");
-    if (!toggle || viewing === undefined || root.classList.contains("mode-fullscreen")) return false;
-    if (root.classList.contains("mode-webscreen") !== viewing) toggle.click();
-    return true;
+    return setPlayerView(playerRoot(), viewing);
   }
 
   function configureView(enabled) {
+    if (!setPlayerView) return;
     viewing = enabled;
     viewObserver?.disconnect();
     if (applyView()) return;
@@ -50,6 +53,7 @@
   }
 
   function publishPage() {
+    if (local || youtube || live) return;
     const part = currentPart();
     if (reportedPart !== part) {
       const video = currentVideo();
@@ -72,10 +76,22 @@
     if (metadata && (metadata.part !== currentPart() || metadata.source !== video.currentSrc)) return;
     window.parent.postMessage({ channel: "tongmu-player-size", href: location.href,
       width: video.videoWidth, height: video.videoHeight,
+      title: title?.(),
       pictureReady: video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA }, parentOrigin);
   }
 
-  for (const event of ["resize", "loadeddata"]) {
+  function reportUnavailable() {
+    window.parent.postMessage({ channel: "tongmu-player-unavailable", href: location.href }, parentOrigin);
+  }
+
+  if (local || youtube || live) {
+    document.addEventListener("error", ({ target }) => {
+      if (target instanceof HTMLVideoElement && !target.videoWidth && playerRoot()?.contains(target)) reportUnavailable();
+    }, true);
+  }
+  onUnavailable?.(reportUnavailable);
+
+  for (const event of ["resize", "loadeddata", "playing"]) {
     document.addEventListener(event, ({ target }) => {
       if (target instanceof HTMLVideoElement && target === currentVideo()) publishVideoSize(target);
     }, true);
@@ -104,6 +120,7 @@
         publishSpeakerVolume(audioCapture);
       }
       if (forceMute && !target.muted) target.muted = true;
+      if (youtube && event === "play") startHistory(target);
     }, true);
   }
 
@@ -153,9 +170,18 @@
     watch(video);
     const time = video.currentTime;
     const sampledAt = performance.timeOrigin + performance.now();
+    let bufferAhead;
+    if (live) {
+      const ranges = video.buffered;
+      for (let index = 0; index < ranges.length; index++) {
+        const end = ranges.end(index);
+        if (ranges.start(index) <= time && end >= time) bufferAhead = end - time;
+      }
+    }
     return {
       time,
       sampledAt,
+      bufferAhead,
       clockReady: video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA,
       duration: video.duration,
       paused: video.paused || video.ended,
@@ -167,6 +193,42 @@
       revision,
       rate: video.playbackRate
     };
+  }
+
+  function startHistory(video) {
+    if (!audioCapture && video && video === currentVideo()) {
+      try { captureAudio(video, "youtube-history", false, false); } catch { /* Playback remains available if PCM capture is unavailable. */ }
+    }
+  }
+
+  function recordHistory(video, samples, startedAt) {
+    if (Math.abs(video.playbackRate - 1) > 0.001) return;
+    const measured = video.currentTime + (startedAt - performance.timeOrigin - performance.now()) / 1000;
+    if (measured < -0.2) return;
+    const start = Math.max(0, Math.abs(measured - historyEnd) < 0.18 ? historyEnd : measured);
+    if (Math.abs(start - historyEnd) >= 0.18) recentAudio = [];
+    recentAudio.push(samples);
+    historyEnd = start + samples.length / 8000;
+    if (recentAudio.length > 1410) recentAudio.shift();
+  }
+
+  function readHistory({ from, to }) {
+    const first = historyEnd - recentAudio.reduce((length, chunk) => length + chunk.length, 0) / 8000;
+    const start = Math.max(from, first);
+    const end = Math.min(to, historyEnd);
+    const length = Math.round((end - start) * 8000);
+    if (!(length >= 32000)) throw new Error("请先让 YouTube 播放几秒，以积累可匹配的音频");
+    const samples = new Float32Array(length);
+    const offset = Math.round((start - first) * 8000);
+    let read = 0;
+    for (const chunk of recentAudio) {
+      const left = Math.max(0, offset - read);
+      const right = Math.min(chunk.length, offset + length - read);
+      if (right > left) samples.set(chunk.subarray(left, right), read + left - offset);
+      read += chunk.length;
+      if (read >= offset + length) break;
+    }
+    return { start, samples };
   }
 
   function restoreCapturePitch(capture) {
@@ -257,7 +319,7 @@
     audioCapture = capture;
     audio.addEventListener("ended", () => { if (audioCapture === capture) closeAudioCapture(); }, { once: true });
     context.resume().catch(() => {});
-    context.audioWorklet.addModule(chrome.runtime.getURL("playback-audio-worklet.js")).then(() => {
+    context.audioWorklet.addModule(chrome.runtime.getURL("audio/playback-audio-worklet.js")).then(() => {
       if (audioCapture !== capture) return;
       const node = new AudioWorkletNode(context, "tongmu-playback-audio", {
         channelCount: 2, channelCountMode: "explicit", outputChannelCount: [1],
@@ -281,7 +343,13 @@
             gain: speakerVolume(capture), samples: data.speaker }, parentOrigin, [data.speaker.buffer]);
           return;
         }
+        if (trimTask?.rateOnly) return;
         const startAt = performance.timeOrigin + performanceTime + 1000 * (data.frame / 8000 - data.delay - contextTime);
+        if (youtube) {
+          if (video !== currentVideo()) return;
+          recordHistory(video, data.samples, startAt);
+        }
+        if (token === "youtube-history") return;
         window.parent.postMessage({ channel: "tongmu-playback-audio", token, documentId, seekCount,
           href: capture.href, frame: data.frame, startAt, samples: data.samples }, parentOrigin, [data.samples.buffer]);
       };
@@ -302,8 +370,8 @@
       if (video && (!data.part || (currentPart() === data.part && metadata?.part === data.part &&
           metadata.source === video.currentSrc && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking))) {
         if (data.captureToken) {
-          try { captureAudio(video, data.captureToken, data.audioFollower === true, data.speaker === true); } catch { /* Playback itself can continue without a capture. */ }
-        }
+          try { captureAudio(video, data.captureToken, data.audioFollower === true, !youtube && data.speaker === true); } catch { /* Playback itself can continue without a capture. */ }
+        } else if (youtube) startHistory(video);
         return stateOf(video);
       }
       if (performance.now() >= deadline) break;
@@ -435,24 +503,38 @@
   }
 
   async function command(data) {
+    if (local && data.command === "load-file" && data.file instanceof File) {
+      closeAudioCapture();
+      if (localUrl) URL.revokeObjectURL(localUrl);
+      localUrl = URL.createObjectURL(data.file);
+      playerRoot().querySelector("video").src = localUrl;
+      return {};
+    }
+    if (youtube && data.command === "audio-history" && Number.isFinite(data.from) && Number.isFinite(data.to) &&
+        data.to > data.from && data.to - data.from <= 360) return readHistory(data);
     if (data.command === "crop-picture") return readCropPicture(data);
     if (data.command === "state") return getState(data);
     if (data.command === "cancel-follow") {
       if (followTask?.token === data.followToken) followTask.cancelled = true;
       if (trimTask?.token === data.followToken) trimTask.finish();
-      if (audioCapture?.token === data.followToken) closeAudioCapture();
+      if (audioCapture?.token === data.followToken) {
+        closeAudioCapture();
+        if (youtube) startHistory(currentVideo());
+      }
       return {};
     }
     const video = currentVideo();
     if (data.command === "configure" || data.command === "view" || data.command === "mute") {
       if (data.command === "configure" || data.command === "view") {
         document.documentElement.setAttribute("data-tongmu-embedded", "");
+        if (live) document.documentElement.setAttribute("data-tongmu-live", "");
         configureView(data.playerView === true);
         publishVideoSize(video);
       }
       if (data.command === "mute" || data.muted === true) {
         setMute(data.muted, video || playerRoot()?.querySelector("video"));
       }
+      if (youtube) startHistory(video);
       return {};
     }
     if (!video) throw new Error("播放器未就绪，请先在画面中点击播放");
@@ -461,6 +543,8 @@
     if (data.documentId !== undefined && (data.documentId !== documentId || data.href !== href)) {
       throw new Error("视频或分 P 已切换，请重新同步");
     }
+    if (live && (data.command === "seek" || data.command === "follow" && data.time !== undefined ||
+        data.command === "audio-adjust" && data.jump)) throw new Error("直播同步仅调整倍速");
     switch (data.command) {
       case "follow": {
         if (data.revision !== revision) throw new Error("播放器状态已改变，等待下一轮校正");
@@ -515,6 +599,17 @@
       case "audio-adjust":
         await adjustAudioPhase(video, data);
         break;
+      case "rate-only": {
+        const { shift, adjustmentMs, followToken } = data;
+        if (trimTask || data.revision !== revision || data.rate !== video.playbackRate || video.paused || video.seeking ||
+            video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA || !Number.isFinite(shift) || !shift ||
+            !(adjustmentMs >= 650 && adjustmentMs <= 7000) || typeof followToken !== "string") return { applied: false };
+        if (live && shift > 0 && (stateOf(video).bufferAhead ?? 0) < 0.65) return { applied: false };
+        const correction = temporarilyChangeRate(video, followToken, Math.sign(shift), adjustmentMs, undefined, 0.02, 180);
+        if (trimTask) trimTask.rateOnly = true;
+        await correction;
+        return { applied: Boolean(correction) };
+      }
       case "speaker-route":
         if (audioCapture?.video === video && audioCapture.token === data.followToken && audioCapture.id === data.mixId) {
           routeSpeaker(audioCapture, data.enabled, data.audibleAt);
@@ -542,7 +637,7 @@
     } catch (error) {
       response.error = error.name === "NotAllowedError" ? "请先在该播放器中手动点击播放" : error.message;
     }
-    const bitmap = response.result?.bitmap;
-    window.parent.postMessage(response, parentOrigin, bitmap ? [bitmap] : []);
+    const transfer = response.result?.bitmap || response.result?.samples?.buffer;
+    window.parent.postMessage(response, parentOrigin, transfer ? [transfer] : []);
   });
 })();

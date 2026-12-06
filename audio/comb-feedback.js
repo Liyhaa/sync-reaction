@@ -108,7 +108,6 @@ export class CombFeedback {
       this.correlation[delay + MAX_DELAY] = this.workR[(delay + n) % n] * scale;
     }
     this.inverse(false);
-    let best;
     const score = delay => {
       const constant = this.workR[(delay + n) % n] * scale;
       const norm = weightSum - constant ** 2 / weightSum;

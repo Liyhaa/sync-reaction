@@ -1,16 +1,19 @@
-import { AUTO_SEARCH_RADIUS, getVideo, loadAudioWindow, MANUAL_SEARCH_RADIUS, parseSource, SAMPLE_RATE, sourceForPart } from "./media.js";
-import { mergedDanmakuWindow, MERGE_WINDOW_SECONDS } from "./danmaku.js";
-import { matchedRate, toVideoTime } from "./timeline.js";
-import { createContinuousSync } from "./continuous-sync.js";
-import { createAudioMonitor } from "./audio-monitor.js";
-import { createSpeakerMix } from "./speaker-mix.js";
-import { createFreeLayout } from "./free-layout.js";
-import { createCropLayout } from "./crop-layout.js";
+import { AUTO_SEARCH_RADIUS, MANUAL_SEARCH_RADIUS } from "./audio/settings.js";
+import { getVideo, sourceForPart } from "./adapters/bilibili.js";
+import { isLiveSource, isVideoSource, parseSource, sourceAt, sourceKey } from "./sources.js";
+import { findFile, forgetFile, localSource, rememberFile } from "./adapters/local.js";
+import { createDanmakuMerge } from "./danmaku/merge.js";
+import { analyze, createAudioMatching, MANUAL_REFERENCE_CONTEXT } from "./audio/audio-matching.js";
+import { createContinuousSync } from "./audio/continuous-sync.js";
+import { createAudioMonitor } from "./audio/audio-monitor.js";
+import { createSpeakerMix } from "./audio/speaker-mix.js";
+import { createFreeLayout } from "./layouts/free.js";
+import { createCropLayout } from "./layouts/crop.js";
+import { createLocalFilePicker } from "./workspace/local-file-picker.js";
+import { createPlayerBridge } from "./workspace/player-bridge.js";
+import { readWorkspace, restoreSource, writeWorkspace } from "./workspace/storage.js";
 
-const SAVED_KEY = "tongmu.workspace.v1";
-const PLAYER_ORIGIN = "https://www.bilibili.com";
 const MAX_CARDS = 4;
-const MANUAL_REFERENCE_CONTEXT = 21;
 const CORNER_REVEAL_WIDTH = 224;
 const CORNER_REVEAL_HEIGHT = 144;
 const grid = document.querySelector("#grid");
@@ -20,6 +23,8 @@ const quickAdd = document.querySelector("#quick-add");
 const quickInput = document.querySelector("#quick-source");
 const quickAddToggle = document.querySelector("#quick-add-toggle");
 const quickAddError = document.querySelector("#quick-add-error");
+const localFileInput = document.querySelector("#local-file-input");
+const localFileButtons = [...document.querySelectorAll(".local-file-button")];
 const feedback = document.querySelector("#feedback");
 const tracks = document.querySelector("#tracks");
 const controls = document.querySelector("#controls");
@@ -32,27 +37,31 @@ const syncButton = document.querySelector("#sync");
 const rematchButton = document.querySelector("#rematch");
 const speakerStatus = document.querySelector("#speaker-status");
 const layoutButtons = [...document.querySelectorAll(".layout-switch button")];
-const addButton = document.querySelector("#add-form button");
+const addButton = document.querySelector('#add-form button[type="submit"]');
 const cards = [];
 const freeLayout = createFreeLayout(grid, cards, save,
   (card, id, dragged) => postFreePlayer(card, { type: "end", id, dragged }));
 const cropLayout = createCropLayout(grid, cards, {
   requestPicture: requestCropPicture,
+  remove: removeCard,
   changed() {
     update();
     save();
   }
 });
 const currentTab = chrome.tabs.getCurrent();
-const pending = new Map();
+const playerBridge = createPlayerBridge();
+const { send } = playerBridge;
+const { applyMatches, followTransport, readAudio, readSnapshot } = createAudioMatching({
+  send, setState, notice, metadata, isContinuous: () => continuousEnabled
+});
 const changedParts = new Map();
-const audioCache = new Map();
+const liveMappings = new WeakMap();
 let referenceId;
 let focusId;
 let layout = "grid";
 let timelineResults = new Map();
 let timelineReference;
-let mergeSession;
 let continuousEnabled = false;
 let pendingSync;
 let busy = false;
@@ -60,6 +69,12 @@ let toastTimer;
 let partSyncTimer;
 let restoreWindowState = "normal";
 let cornerPointerCard;
+let youtubeEmbedding;
+let liveRematchTimer;
+
+function needsHoverProbe(card) {
+  return card?.source.kind === "web" || isLiveSource(card?.source);
+}
 
 function trackCornerPointer(x, y, card) {
   if (cornerPointerCard !== card) {
@@ -71,7 +86,7 @@ function trackCornerPointer(x, y, card) {
   const top = Math.max(0, innerHeight - CORNER_REVEAL_HEIGHT);
   const near = x >= left && y >= top && x < innerWidth && y < innerHeight;
   cornerControls.toggleAttribute("data-near", near);
-  if (card?.source.kind === "web") {
+  if (needsHoverProbe(card)) {
     // The probe only covers the region the pointer has yet to enter, so ordinary input reaches the iframe.
     const frame = card.frame.getBoundingClientRect();
     const probeX = Math.max(0, Math.min(left - frame.left, frame.width));
@@ -135,24 +150,34 @@ function setAudioDelay(card, shift, precise) {
 }
 
 function save() {
-  localStorage.setItem(SAVED_KEY, JSON.stringify({
-    sources: cards.map(card => card.source.href),
-    reference: cards.findIndex(card => card.id === referenceId),
-    focus: cards.findIndex(card => card.id === focusId),
-    layout,
+  writeWorkspace(cards, {
+    referenceId, focusId, layout,
     free: freeLayout.settings(),
     crop: cropLayout.settings()
-  }));
+  });
 }
 
-function biliCards() {
-  return cards.filter(card => card.source.kind === "bili");
+function videoCards() {
+  return cards.filter(card => isVideoSource(card.source));
 }
 
-function sourceKey(source) {
-  const id = source.idParams.bvid || "av" + source.idParams.aid;
-  return `${id}:${source.part}`;
+function referenceCards(videos = videoCards()) {
+  const live = videos.filter(card => isLiveSource(card.source));
+  return live.length ? live : videos;
 }
+
+const danmaku = createDanmakuMerge({
+  mergeStatus, send,
+  context() {
+    const cropBase = layout === "crop" ? cropLayout.readyBase() : undefined;
+    const primary = cropBase || (layout === "focus" ? cards.find(card => card.id === focusId) : undefined);
+    const previews = cropBase ? cropLayout.followers() : cards.filter(card => card !== primary);
+    return { primary, previews, isCrop: !!cropBase };
+  },
+  mappingFor: card => timelineResults.get(card),
+  isWaiting: card => follower.isWaiting(card)
+});
+const { refresh: refreshMergedDanmaku } = danmaku;
 
 function showSpeakerStatus(text, tone = "") {
   speakerStatus.textContent = text;
@@ -160,98 +185,25 @@ function showSpeakerStatus(text, tone = "") {
   speakerStatus.hidden = !text;
 }
 
-function postDanmaku(card, message) {
-  card.frame.contentWindow?.postMessage({ ...message, channel: "tongmu-danmaku" }, PLAYER_ORIGIN);
-}
-
-function showMergeStatus(text, tone = "") {
-  mergeStatus.textContent = text;
-  mergeStatus.dataset.tone = tone;
-}
-
-function startMergedDanmaku(session) {
-  const [focus, ...others] = session.sources;
-  postDanmaku(session.focus, {
-    type: "start", token: session.token, href: focus.href, cid: focus.cid, duration: focus.duration,
-    windowSeconds: MERGE_WINDOW_SECONDS, otherCount: others.length
-  });
-}
-
-function refreshMergedDanmaku(reattach = false) {
-  const cropBase = layout === "crop" ? cropLayout.readyBase() : undefined;
-  const live = layout === "focus" || !!cropBase;
-  mergeStatus.hidden = !live;
-  const focus = cropBase || (layout === "focus" ? biliCards().find(card => card.id === focusId) : undefined);
-  const mapping = focus && timelineResults.get(focus);
-  let sources = [];
-  let matchedSources = 0;
-  if (mapping && mapping.key === sourceKey(focus.source) && !follower.isWaiting(focus)) {
-    const pools = new Map([[mapping.cid, { ...mapping, card: focus }]]);
-    matchedSources = 1;
-    const previews = cropBase ? cropLayout.followers() : cards.filter(card => card !== focus);
-    for (const [index, card] of previews.entries()) {
-      if (card.source.kind !== "bili" || follower.isWaiting(card)) continue;
-      const result = timelineResults.get(card);
-      if (result?.key !== sourceKey(card.source)) continue;
-      matchedSources++;
-      if (!pools.has(result.cid)) pools.set(result.cid, { ...result, card, previewNumber: index + 1 });
-    }
-    sources = [...pools.values()];
-  }
-  const signature = sources.length >= 2 ? JSON.stringify(sources.map(({ card, ...source }) =>
-    [card.id, source])) : undefined;
-  if (signature && signature === mergeSession?.signature) {
-    if (reattach) startMergedDanmaku(mergeSession);
-    return;
-  }
-  if (mergeSession) postDanmaku(mergeSession.focus, { type: "stop", token: mergeSession.token });
-  mergeSession = undefined;
-  if (!live) return;
-  if (!signature) {
-    if (!focus) showMergeStatus("聚焦 B 站视频后可合并弹幕。");
-    else if (matchedSources > 1) showMergeStatus("当前已同步的视频共用同一个弹幕池。");
-    else showMergeStatus(cropBase ? "同步基底和另一条 B 站视频后即可合并弹幕。" : "同步主画面和另一条 B 站视频后即可合并弹幕。");
-    return;
-  }
-  mergeSession = { focus, sources, signature, token: crypto.randomUUID() };
-  showMergeStatus("正在加载已同步视频的弹幕…");
-  startMergedDanmaku(mergeSession);
-}
-
-async function serveMergedDanmaku(frame, request) {
-  const session = mergeSession;
-  if (!session || session.focus.frame.contentWindow !== frame || request.token !== session.token ||
-      typeof request.request !== "string" || !Number.isInteger(request.segment) || request.segment < 0 ||
-      request.segment * MERGE_WINDOW_SECONDS >= session.sources[0].duration) return;
-  session.request = request.request;
-  const batch = await mergedDanmakuWindow(session.sources, request.segment, (source, from, to) =>
-    send(source.card, "read", { cid: source.cid, href: source.href, from, to }, "tongmu-danmaku"));
-  if (mergeSession !== session || session.request !== request.request) return;
-  postDanmaku(session.focus, { type: "window", token: session.token, request: request.request, batch });
-  if (batch.loaded) {
-    const loaded = batch.loaded + 1;
-    const unavailable = session.sources.length - loaded;
-    showMergeStatus(`已合并 ${loaded} 路弹幕${unavailable ? `，另有 ${unavailable} 路暂不可用` : ""}。`,
-      unavailable ? "warning" : "success");
-  } else {
-    showMergeStatus("合并弹幕暂不可用，仍显示主画面原弹幕。", "warning");
-  }
-}
-
 function update() {
-  const videos = biliCards();
+  const videos = videoCards();
+  const choices = referenceCards(videos);
+  const hasLive = choices.some(card => isLiveSource(card.source));
   grid.dataset.count = cards.length;
   grid.dataset.rows = cards.length >= 3 ? "2" : "1";
   grid.dataset.layout = layout;
-  cropLayout.update(layout === "crop");
+  cropLayout.update(layout === "crop", busy);
   const cropBase = layout === "crop" ? cropLayout.base() : undefined;
   const floatingBase = cropLayout.readyBase();
   freeLayout.setCropBase(floatingBase, cropLayout.baseWindow());
   const cropLayers = ["select", "complete"].includes(grid.dataset.cropPhase);
-  if (cropBase) selectReference(cropBase);
+  const currentReference = choices.find(card => card.id === referenceId);
+  const preferred = hasLive ? currentReference || choices[0] : cropBase || currentReference || choices[0];
+  if (preferred) selectReference(preferred);
   for (const button of layoutButtons) button.setAttribute("aria-pressed", button.dataset.layout === layout);
   document.querySelector("#count").textContent = `${cards.length} / ${MAX_CARDS}`;
   addButton.disabled = cards.length >= MAX_CARDS;
+  for (const button of localFileButtons) button.disabled = addButton.disabled;
   for (const card of videos) {
     const selected = card.id === referenceId;
     const delay = card.track.querySelector(".audio-delay");
@@ -261,7 +213,9 @@ function update() {
     const reference = card.track.querySelector(".reference");
     reference.textContent = selected ? "基准视频" : "设为基准";
     reference.setAttribute("aria-pressed", selected);
-    reference.disabled = busy || (!!cropBase && card !== cropBase);
+    const restricted = !choices.includes(card);
+    reference.disabled = busy || restricted || (!hasLive && !!cropBase && card !== cropBase);
+    reference.title = restricted ? "有直播时只能选择直播作为同步基准" : "";
     card.track.querySelector(".parts").disabled = busy;
   }
   for (const card of cards) {
@@ -276,7 +230,7 @@ function update() {
     if (freeControls.hidden !== hideFreeControls) {
       freeControls.hidden = hideFreeControls;
       delete card.element.dataset.freeCursorIdle;
-      if (card.source.kind === "bili") configureFreePlayer(card);
+      if (isVideoSource(card.source)) configureFreePlayer(card);
     }
     const interactiveCropCard = layout === "crop" && cropLayout.interactive(card);
     card.element.inert = cropLayers && !interactiveCropCard;
@@ -288,7 +242,7 @@ function update() {
   syncButton.setAttribute("aria-pressed", continuousEnabled);
   syncButton.title = continuousEnabled ? "关闭持续同步" : "开启持续同步";
   rematchButton.disabled = busy || videos.length < 2;
-  rematchButton.setAttribute("aria-busy", busy);
+  rematchButton.setAttribute("aria-busy", busy || !!liveRematchTimer);
   grid.querySelectorAll(".empty").forEach(element => element.remove());
   const parallel = layout === "grid" || ["base", "restoring", "unavailable"].includes(grid.dataset.cropPhase);
   if (cards.length === 0 || (parallel && cards.length === 3)) {
@@ -302,10 +256,25 @@ function update() {
 
 window.addEventListener("message", event => {
   const data = event.data;
-  if (event.origin !== PLAYER_ORIGIN) return;
-  if (data?.channel === "tongmu-free-layout") {
-    const card = biliCards().find(candidate => candidate.frame.contentWindow === event.source);
+  if (typeof data === "string" && data.startsWith("playerOperation-")) {
+    const card = cards.find(candidate => isLiveSource(candidate.source) && candidate.playerOrigin === event.origin &&
+      candidate.frame.contentWindow === event.source);
     if (!card) return;
+    try {
+      const operation = JSON.parse(data.slice("playerOperation-".length));
+      if (operation.type === "liveStateChange" && operation.value?.status === 0) playerUnavailable(card, "直播间当前未开播。");
+    } catch { /* Ignore unknown events from the native player. */ }
+    return;
+  }
+  if (typeof data?.channel !== "string" || !data.channel.startsWith("tongmu-")) return;
+  if (data.channel === "tongmu-player-response") {
+    playerBridge.receive(event);
+    return;
+  }
+  const card = videoCards().find(candidate => candidate.frame.contentWindow === event.source &&
+    candidate.playerOrigin === event.origin);
+  if (!card) return;
+  if (data.channel === "tongmu-free-layout") {
     if (data.type === "hover" && Number.isFinite(data.x) && Number.isFinite(data.y)) {
       const box = card.frame.getBoundingClientRect();
       trackCornerPointer(box.left + data.x, box.top + data.y, card);
@@ -321,76 +290,51 @@ window.addEventListener("message", event => {
     return;
   }
   if (data?.channel === "tongmu-danmaku-request") {
-    serveMergedDanmaku(event.source, data).catch(() => {});
+    if (card.source.kind === "bili") danmaku.serve(event.source, data).catch(() => {});
     return;
   }
   if (data?.channel === "tongmu-danmaku-unavailable") {
-    if (mergeSession?.token === data.token && mergeSession.focus.frame.contentWindow === event.source) {
-      showMergeStatus("本页的 B 站原生弹幕列表暂不可用。", "warning");
-    }
+    if (card.source.kind === "bili") danmaku.unavailable(event.source, data.token);
     return;
   }
   if (data?.channel === "tongmu-player-page") {
-    const card = biliCards().find(candidate => candidate.frame.contentWindow === event.source);
-    if (card) updatePlayerPage(card, data.href);
+    if (card.source.kind === "bili") updatePlayerPage(card, data.href);
     return;
   }
   if (data?.channel === "tongmu-player-size") {
-    const card = biliCards().find(candidate => candidate.frame.contentWindow === event.source);
-    if (card) updateVideoRatio(card, data);
+    updateVideoRatio(card, data);
+    return;
+  }
+  if (data.channel === "tongmu-player-unavailable" && card.source.kind !== "bili") {
+    try {
+      if (sourceKey(sourceAt(card, data.href)) === sourceKey(card.source)) {
+        const message = isLiveSource(card.source) ? "直播播放器暂不可用，请检查直播是否仍在进行。" :
+          card.source.kind === "youtube" ? "YouTube 播放器暂不可用，请尝试在原网页打开。" : "Chrome 无法播放此文件，请换用支持的格式。";
+        playerUnavailable(card, message);
+      }
+    } catch { /* Ignore a status message from a prior video. */ }
     return;
   }
   if (data?.channel === "tongmu-playback-audio") {
-    if (continuousEnabled && !document.hidden) {
-      const card = biliCards().find(candidate => candidate.frame.contentWindow === event.source);
-      if (card) follower.record(card, data);
+    if ((continuousEnabled || liveRematchTimer) && !document.hidden) {
+      follower.record(card, data);
     }
     return;
   }
   if (["tongmu-speaker-pcm", "tongmu-speaker-gap", "tongmu-speaker-volume"].includes(data?.channel)) {
     if (continuousEnabled && !document.hidden) {
-      const card = biliCards().find(candidate => candidate.frame.contentWindow === event.source);
-      if (card && data.channel === "tongmu-speaker-pcm") speaker.record(card, data);
-      else if (card) speaker.event(card, data);
+      if (data.channel === "tongmu-speaker-pcm") speaker.record(card, data);
+      else speaker.event(card, data);
     }
     return;
   }
-  if (data?.channel !== "tongmu-player-response") return;
-  const request = pending.get(data.id);
-  if (!request || request.frame !== event.source) {
-    if (data.result?.bitmap instanceof ImageBitmap) data.result.bitmap.close();
-    return;
-  }
-  request.finish(data.error ? new Error(data.error) : null, data.result);
 });
-
-function send(card, command, args = {}, channel = "tongmu-player") {
-  return new Promise((resolve, reject) => {
-    const id = crypto.randomUUID();
-    const frame = card.frame.contentWindow;
-    if (!frame) return reject(new Error("播放器已移除"));
-    const finish = (error, result) => {
-      clearTimeout(timer);
-      pending.delete(id);
-      if (error) reject(error);
-      else resolve(result);
-    };
-    const timeout = command === "crop-picture" ? 1100 : args.monitor ? 600 : channel === "tongmu-danmaku" ? 8500 :
-      command === "seek" || command === "follow" || (command === "audio-adjust" && args.jump) ? 9400 :
-      command === "play" || command === "transport" ? 7000 :
-      command === "audio-adjust" ? Math.max(2600, args.adjustmentMs + 750) : 2600;
-    const timer = setTimeout(() => finish(new Error("播放器未响应，请先在画面中点击播放")), timeout);
-    pending.set(id, { frame, finish });
-    frame.postMessage({ ...args, channel, id, command }, PLAYER_ORIGIN);
-  });
-}
 
 async function requestCropPicture(card, input) {
   const picture = await send(card, "crop-picture", input);
   if (!picture?.bitmap) return picture;
   try {
-    const source = parseSource(picture.href);
-    if (source.kind === "bili" && sourceKey(source) === sourceKey(card.source)) return picture;
+    if (sourceKey(sourceAt(card, picture.href)) === sourceKey(card.source)) return picture;
   } catch { /* The iframe can change pages while composing a picture. */ }
   picture.bitmap.close();
   return {};
@@ -402,13 +346,7 @@ function metadata(card, signal, source = card.source) {
     if (card.source.href !== source.href) return video;
     card.videoSource = source.href;
     card.video = video;
-    card.track.querySelector("h3").textContent = video.title;
-    card.track.querySelector("h3").title = video.title;
-    card.frame.title = video.title;
-    card.element.querySelector(".crop-base-choice").setAttribute("aria-label", `将 ${video.title} 设为基底`);
-    card.closeButton.setAttribute("aria-label", `关闭 ${video.title}`);
-    card.element.querySelector(".focus-card").setAttribute("aria-label", `放大 ${video.title}`);
-    card.element.querySelector(".free-controls").setAttribute("aria-label", `窗口操作 ${video.title}`);
+    setCardTitle(card, video.title);
     card.track.querySelector(".author").textContent = video.author || "";
     const parts = card.track.querySelector(".parts");
     parts.replaceChildren(...video.parts.map(part =>
@@ -441,7 +379,7 @@ function setSource(card, source) {
 }
 
 function postFreePlayer(card, data) {
-  card.frame.contentWindow?.postMessage({ ...data, channel: "tongmu-free-layout" }, PLAYER_ORIGIN);
+  card.frame.contentWindow?.postMessage({ ...data, channel: "tongmu-free-layout" }, card.playerOrigin);
 }
 
 function configureFreePlayer(card) {
@@ -453,22 +391,32 @@ function configurePlayer(card) {
   return send(card, "configure", { playerView: card.playerView, muted: card.muted });
 }
 
-function updateVideoRatio(card, { href, width, height, pictureReady }) {
+function updateVideoRatio(card, { href, width, height, pictureReady, title }) {
   if (typeof href !== "string" || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
       width <= 0 || height <= 0) return;
   let source;
   try {
-    source = parseSource(href);
+    source = sourceAt(card, href);
   } catch {
     return;
   }
-  if (source.kind !== "bili" || source.part !== card.source.part ||
-      (card.requestedPart && source.part !== card.requestedPart)) return;
-  const id = source.idParams.bvid || source.idParams.aid;
-  const resolvedBvid = card.videoSource === card.source.href ? card.video?.bvid : undefined;
-  if (id !== (card.source.idParams.bvid || card.source.idParams.aid) && id !== resolvedBvid) return;
+  if (source.kind === "bili") {
+    if (source.part !== card.source.part || (card.requestedPart && source.part !== card.requestedPart)) return;
+    const id = source.idParams.bvid || source.idParams.aid;
+    const resolvedBvid = card.videoSource === card.source.href ? card.video?.bvid : undefined;
+    if (id !== (card.source.idParams.bvid || card.source.idParams.aid) && id !== resolvedBvid) return;
+  } else if (sourceKey(source) !== sourceKey(card.source)) return;
+  if (source.kind === "youtube" && typeof title === "string" && title && card.frame.title !== title) {
+    setCardTitle(card, title);
+  }
   const firstPicture = pictureReady === true && !card.pictureReady;
-  if (firstPicture) card.pictureReady = true;
+  if (firstPicture) {
+    card.pictureReady = true;
+    if (card.pictureUnavailable) {
+      card.pictureUnavailable = false;
+      if (!busy) setState(card, "");
+    }
+  }
   const ratio = width / height;
   const ratioChanged = card.videoRatio !== ratio;
   if (ratioChanged) card.videoRatio = ratio;
@@ -490,8 +438,14 @@ function schedulePartSync(card) {
 }
 
 function selectReference(card) {
-  if (referenceId === card.id) return;
+  if (referenceId === card.id || !referenceCards().includes(card)) return;
+  const previous = cards.find(item => item.id === referenceId);
   referenceId = card.id;
+  if (isLiveSource(previous?.source) || isLiveSource(card.source)) {
+    timelineResults.clear();
+    timelineReference = undefined;
+  }
+  if (isLiveSource(card.source) && pendingSync) pendingSync.abort.abort();
   if (continuousEnabled) schedulePartSync(card);
 }
 
@@ -500,7 +454,7 @@ function runPartSync() {
   const parts = new Map([...changedParts].filter(([card, part]) =>
     cards.includes(card) && card.source.part === part));
   changedParts.clear();
-  if (parts.size && biliCards().length > 1) synchronize(parts);
+  if (parts.size && videoCards().length > 1) synchronize(parts);
 }
 
 function updatePlayerPage(card, href) {
@@ -523,19 +477,120 @@ function updatePlayerPage(card, href) {
   } catch { /* Ignore iframe navigation away from a supported video page. */ }
 }
 
-function add(source, freeSettings) {
+function removeCard(card) {
+  const index = cards.indexOf(card);
+  if (index < 0 || busy) return;
+  const active = document.activeElement;
+  const restoreFocus = active === card.closeButton || active?.matches(".crop-tile .window-close");
+  if (cornerPointerCard === card) trackCornerPointer(-1, -1);
+  cards.splice(index, 1);
+  cropLayout.removeSource(index);
+  changedParts.delete(card);
+  timelineResults.delete(card);
+  card.lifecycle.abort();
+  playerBridge.detach(card);
+  if (card.source.kind === "local") forgetFile(card.source.id).catch(() => {});
+  card.element.remove();
+  card.track.remove();
+  if (card.id === referenceId) {
+    referenceId = undefined;
+    if (isLiveSource(card.source)) {
+      timelineResults.clear();
+      timelineReference = undefined;
+    }
+  }
+  if (card.id === focusId) focusId = cards[0]?.id;
+  update();
+  if (videoCards().length < 2 || !cards.some(item => isLiveSource(item.source))) finishLiveRematch();
+  save();
+  if (restoreFocus) {
+    const next = cropLayout.readyBase() || cards[Math.min(index, cards.length - 1)];
+    (next?.closeButton || quickAddToggle).focus();
+  }
+}
+
+function setCardTitle(card, title) {
+  card.frame.title = title;
+  const heading = card.track.querySelector("h3");
+  heading.textContent = heading.title = title;
+  card.closeButton.setAttribute("aria-label", `关闭 ${title}`);
+  card.element.querySelector(".crop-base-choice").setAttribute("aria-label", `将 ${title} 设为基底`);
+  card.element.querySelector(".focus-card").setAttribute("aria-label", `放大 ${title}`);
+  card.element.querySelector(".free-controls").setAttribute("aria-label", `窗口操作 ${title}`);
+}
+
+function playerUnavailable(card, message) {
+  const first = !card.pictureUnavailable;
+  card.pictureReady = false;
+  card.pictureUnavailable = true;
+  setState(card, message, "warning");
+  if (first && grid.dataset.cropPhase === "restoring") update();
+}
+
+function sendLocalFile(card) {
+  if (!card.frameLoaded || !card.file) return;
+  send(card, "load-file", { file: card.file }).catch(error => {
+    if (cards.includes(card)) playerUnavailable(card, error.message);
+  });
+}
+
+function setLocalFile(card, file) {
+  if (!cards.includes(card)) return;
+  if (card.file) timelineResults.delete(card);
+  card.file = file;
+  card.source.title = file.name;
+  card.pictureReady = false;
+  setCardTitle(card, file.name);
+  for (const button of card.reopenFile) button.hidden = true;
+  sendLocalFile(card);
+  setState(card, "");
+  if (continuousEnabled) schedulePartSync(card);
+}
+
+async function restoreLocalFile(card) {
+  try {
+    card.fileHandle = await findFile(card.source.id);
+    if (await card.fileHandle?.queryPermission({ mode: "read" }) === "granted") {
+      setLocalFile(card, await card.fileHandle.getFile());
+      return;
+    }
+  } catch { /* The file was moved or Chrome no longer grants access. */ }
+  if (!cards.includes(card)) return;
+  for (const button of card.reopenFile) button.hidden = false;
+  playerUnavailable(card, "请重新打开文件以恢复本地视频。");
+}
+
+function loadYoutubeFrame(card) {
+  youtubeEmbedding ??= chrome.runtime.sendMessage({ type: "youtube-embed" }).then(result => {
+    if (result?.ok !== true) throw new Error("无法初始化 YouTube 播放器");
+  }).catch(error => {
+    youtubeEmbedding = undefined;
+    throw error;
+  });
+  youtubeEmbedding.then(() => {
+    if (cards.includes(card)) card.frame.src = card.source.frameHref;
+  }).catch(error => {
+    if (cards.includes(card)) playerUnavailable(card, error.message);
+  });
+}
+
+function add(source, freeSettings, file, fileHandle) {
   if (cards.length >= MAX_CARDS) throw new Error("最多可添加 4 路，请先移除一项");
   const element = document.querySelector("#card").content.firstElementChild.cloneNode(true);
   const track = document.querySelector("#track").content.firstElementChild.cloneNode(true);
   const frame = document.createElement("iframe");
   const closeButton = element.querySelector(".window-close");
-  const card = { id: crypto.randomUUID(), source, element, track, frame, closeButton, muted: false, playerView: true };
+  const playerOrigin = source.kind === "local" ? location.origin : new URL(source.frameHref || source.href).origin;
+  const card = { id: crypto.randomUUID(), source, element, track, frame, closeButton, playerOrigin, muted: false, playerView: true };
   closeButton.setAttribute("aria-label", `关闭 ${source.title}`);
   freeLayout.attach(card, freeSettings);
   cropLayout.attach(card, element.querySelector(".crop-base-choice"));
   const isBili = source.kind === "bili";
+  const isLocal = source.kind === "local";
+  const isYoutube = source.kind === "youtube";
+  const isVideo = isVideoSource(source);
   const hoverProbe = element.querySelector(".web-hover-probe");
-  if (!isBili) {
+  if (needsHoverProbe(card)) {
     hoverProbe.hidden = false;
     hoverProbe.addEventListener("pointerenter", event => {
       if (event.pointerType === "mouse") trackCornerPointer(event.clientX, event.clientY, card);
@@ -543,12 +598,16 @@ function add(source, freeSettings) {
   }
   frame.title = source.title;
   track.querySelector("h3").textContent = source.title;
-  track.querySelector(".external").href = source.href;
+  const external = track.querySelector(".external");
+  external.href = source.href;
+  external.hidden = isLocal;
   frame.allow = "autoplay; fullscreen; picture-in-picture";
   frame.allowFullscreen = true;
-  frame.sandbox = "allow-scripts allow-same-origin allow-forms allow-popups allow-presentation";
-  if (isBili) frame.sandbox.add("allow-popups-to-escape-sandbox");
-  frame.src = source.href;
+  if (!isLocal) {
+    frame.sandbox = "allow-scripts allow-same-origin allow-forms allow-popups allow-presentation";
+    if (isVideo) frame.sandbox.add("allow-popups-to-escape-sandbox");
+  }
+  if (!isYoutube) frame.src = source.frameHref || source.href;
   element.querySelector(".screen").append(frame);
   focusId ??= card.id;
   const focus = element.querySelector(".focus-card");
@@ -558,34 +617,28 @@ function add(source, freeSettings) {
     update();
     save();
   });
-  function close() {
-    const index = cards.indexOf(card);
-    const restoreFocus = document.activeElement === closeButton;
-    if (cornerPointerCard === card) trackCornerPointer(-1, -1);
-    cards.splice(index, 1);
-    cropLayout.sourceListChanged();
-    changedParts.delete(card);
-    card.lifecycle.abort();
-    element.remove();
-    track.remove();
-    if (card.id === referenceId) referenceId = biliCards()[0]?.id;
-    if (card.id === focusId) focusId = cards[0]?.id;
-    update();
-    save();
-    if (restoreFocus) (cards[Math.min(index, cards.length - 1)]?.closeButton || quickAddToggle).focus();
-  }
-  closeButton.addEventListener("click", close);
-  track.querySelector(".remove").addEventListener("click", close);
-  track.querySelector(".card-controls").hidden = !isBili;
+  closeButton.addEventListener("click", () => removeCard(card));
+  track.querySelector(".remove").addEventListener("click", () => removeCard(card));
+  track.querySelector(".card-controls").hidden = !isVideo;
   card.lifecycle = new AbortController();
-  if (isBili) {
+  if (isVideo) {
     frame.addEventListener("load", () => {
+      if (!frame.hasAttribute("src")) return;
+      card.frameLoaded = true;
       delete card.element.dataset.freeCursorIdle;
       freeLayout.playerReloaded(card);
+      if (isLocal) sendLocalFile(card);
       configurePlayer(card).catch(() => {});
       if (card.id === focusId || card === cropLayout.readyBase()) refreshMergedDanmaku(true);
     });
     referenceId ??= card.id;
+  }
+  if (isLocal) {
+    card.reopenFile = [element.querySelector(".reopen-file"), track.querySelector(".reopen-file")];
+    card.fileHandle = fileHandle;
+    for (const button of card.reopenFile) button.addEventListener("click", () => selectLocalFiles(card));
+  }
+  if (isBili) {
     const view = track.querySelector(".page-view");
     view.hidden = false;
     view.title = "切换到完整网页";
@@ -613,8 +666,11 @@ function add(source, freeSettings) {
       frame.src = source.href;
       schedulePartSync(card);
     });
+    refreshMetadata(card);
+  }
+  if (isVideo) {
     track.querySelector(".reference").addEventListener("click", () => {
-      if (referenceId === card.id) return;
+      if (referenceId === card.id || !referenceCards().includes(card)) return;
       selectReference(card);
       update();
       save();
@@ -633,159 +689,27 @@ function add(source, freeSettings) {
         mute.disabled = false;
       }
     });
-    refreshMetadata(card);
   } else {
     setState(card, "若网页禁止嵌入，可用右上角打开原网页");
   }
   cards.push(card);
-  cropLayout.sourceListChanged();
+  cropLayout.resetLayout();
   grid.append(element);
   tracks.append(track);
+  if (isYoutube) loadYoutubeFrame(card);
+  if (isLocal) {
+    if (file) setLocalFile(card, file);
+    else restoreLocalFile(card);
+  }
   update();
   return card;
 }
 
-function analyze(reference, targets, radius, signal) {
-  const worker = new Worker("align-worker.js", { type: "module" });
-  return new Promise((resolve, reject) => {
-    const finish = (error, result) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", aborted);
-      worker.terminate();
-      if (error) reject(error);
-      else resolve(result);
-    };
-    const timer = setTimeout(() => finish(new Error("音频分析超时，请重新同步")), 30000);
-    const aborted = () => finish(signal.reason);
-    if (signal?.aborted) return aborted();
-    signal?.addEventListener("abort", aborted, { once: true });
-    worker.onerror = () => finish(new Error("音频分析无法启动"));
-    worker.onmessage = ({ data }) => finish(data.error ? new Error(data.error) : null, data.results);
-    const buffers = [reference, ...targets].map(item => item.samples.buffer);
-    worker.postMessage({ reference, targets, radius }, buffers);
-  });
-}
-
-function samePlayback(previous, current) {
-  return current.paused === previous.paused && !current.seeking && current.revision === previous.revision &&
-    current.documentId === previous.documentId && current.href === previous.href;
-}
-
-function playbackIdentity({ documentId, href }) {
-  return { documentId, href };
-}
-
-async function settlePlayback(referenceCard, aligned, resumed, run, signal) {
-  const previous = resumed.get(referenceCard);
-  if (!previous || !aligned.size) return;
-  await new Promise(resolve => setTimeout(resolve, 220));
-  if (signal.aborted) return;
-
-  const entries = [...aligned];
-  const states = await Promise.allSettled([
-    send(referenceCard, "state"),
-    ...entries.map(([card]) => send(card, "state"))
-  ]);
-  const baseline = states[0].value;
-  if (!baseline?.clockReady || !samePlayback(previous, baseline) || baseline.paused) return;
-
-  const corrections = entries.flatMap(([card, match], index) => {
-    const state = states[index + 1].value;
-    const prior = resumed.get(card);
-    if (!prior || !state?.clockReady || !samePlayback(prior, state) || state.paused ||
-        Math.abs(state.rate - matchedRate(match, baseline.rate)) > 0.001 ||
-        Math.abs(state.sampledAt - baseline.sampledAt) > 100) return [];
-    // Readings may arrive from different renderers. Compare them at the same instant.
-    const elapsed = (state.sampledAt - baseline.sampledAt) / 1000;
-    const desiredTime = toVideoTime(match, baseline.time + elapsed * baseline.rate);
-    const error = desiredTime - state.time;
-    if (Math.abs(error) < 0.014 || Math.abs(error) > 0.24) return [];
-    return [{ card, state, desiredTime }];
-  });
-  if (!corrections.length || signal.aborted) return;
-  notice("正在校准恢复播放后的时差…");
-  await Promise.allSettled(corrections.map(({ card, state, desiredTime }) => send(card, "trim", {
-    ...playbackIdentity(state), revision: state.revision, rate: state.rate, sampledAt: state.sampledAt, desiredTime,
-    followToken: run.token
-  })));
-}
-
-async function applyMatches(reference, matches, run, signal) {
-  const referenceState = await send(reference.card, "state");
-  if (!samePlayback(reference.state, referenceState)) throw new Error("基准视频的播放状态已改变，请重新同步");
-
-  const available = await Promise.all(matches.map(async entry => {
-    try {
-      const state = await send(entry.card, "state");
-      if (!samePlayback(entry.state, state)) throw new Error("播放状态已改变，请重新同步");
-      const time = toVideoTime(entry, referenceState.time);
-      if (time < 0 || time >= state.duration || Math.abs(time - state.time) > run.radius) {
-        throw new Error("匹配位置超出本次搜索范围或视频边界");
-      }
-      return { ...entry, state };
-    } catch (error) {
-      setState(entry.card, error.message, "warning");
-      return null;
-    }
-  }));
-  const usable = available.filter(Boolean);
-  if (!usable.length) return new Map();
-  signal.throwIfAborted();
-
-  const stopped = new Map();
-  const pause = async entry => {
-    const identity = playbackIdentity(entry.state);
-    const state = await send(entry.card, "pause", { ...identity, revision: entry.state.revision });
-    if (!referenceState.paused && !entry.state.paused) stopped.set(entry.card, identity);
-    return state;
-  };
-  const aligned = new Map();
-  const resumed = new Map();
-  const referencePause = pause({ ...reference, state: referenceState });
-  try {
-    await Promise.allSettled(usable.map(async entry => {
-      try {
-        const [baseline, paused] = await Promise.all([referencePause, pause(entry)]);
-        signal.throwIfAborted();
-        const time = toVideoTime(entry, baseline.time);
-        const shift = time - paused.time;
-        const identity = playbackIdentity(entry.state);
-        await send(entry.card, "seek", { ...identity, time, radius: run.radius });
-        const rate = matchedRate(entry, referenceState.rate);
-        if (Math.abs(rate - entry.state.rate) > 0.001) {
-          await send(entry.card, "rate", { ...identity, rate });
-        }
-        aligned.set(entry.card, { shift, offset: entry.offset, anchorTime: entry.anchorTime, rateRatio: entry.rateRatio || 1 });
-        if (!referenceState.paused) stopped.set(entry.card, identity);
-      } catch (error) {
-        setState(entry.card, error.message, "warning");
-      }
-    }));
-    await referencePause;
-  } finally {
-    await Promise.all([...stopped].map(async ([card, identity]) => {
-      try {
-        const captureClock = !run.continuous && (card === reference.card || aligned.has(card));
-        const result = await send(card, "play", { ...identity, captureClock });
-        if (captureClock) resumed.set(card, result);
-      } catch (error) {
-        aligned.delete(card);
-        setState(card, error.message, "warning");
-      }
-    }));
-  }
-  if (!run.continuous) await settlePlayback(reference.card, aligned, resumed, run, signal);
-  for (const [card, { shift }] of aligned) {
-    setState(card, Math.abs(shift) < 0.06 ? "已对齐" :
-      `已对齐 · ${shift > 0 ? "+" : "−"}${Math.abs(shift).toFixed(2)} 秒`, "success");
-  }
-  return aligned;
-}
-
 function timelineFor(entry, match = { offset: 0, rateRatio: 1, anchorTime: entry.state.time }) {
   return {
-    key: sourceKey(entry.source), cid: entry.video.cid, duration: entry.state.duration,
-    href: entry.state.href, offset: match.offset, rateRatio: match.rateRatio || 1, anchorTime: match.anchorTime
+    key: sourceKey(entry.source), cid: entry.video?.cid, duration: entry.state.duration,
+    href: entry.state.href, offset: match.offset, rateRatio: match.rateRatio || 1, anchorTime: match.anchorTime,
+    clockOnly: match.clockOnly === true
   };
 }
 
@@ -801,83 +725,44 @@ function saveTimelines(reference, targets, aligned) {
   refreshMergedDanmaku();
 }
 
-async function readSnapshot(card, part, signal) {
-  const attempts = part ? 4 : continuousEnabled ? 6 : 1;
-  let error;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    if (signal.aborted) return null;
-    try {
-      const state = await send(card, "state", { part });
-      if (!state.seeking || attempt === attempts - 1) return { card, state };
-    } catch (failure) {
-      error = failure;
-    }
-    if (attempt + 1 < attempts) await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  setState(card, error.message, "warning");
-  return null;
-}
-
-async function followTransport(entry, paused) {
-  if (entry.state.paused === paused) return entry;
-  try {
-    const state = await send(entry.card, "transport", {
-      ...playbackIdentity(entry.state), revision: entry.state.revision, paused
-    });
-    return { ...entry, state };
-  } catch (error) {
-    setState(entry.card, error.message, "warning");
-    return { ...entry, transportError: error.message };
-  }
-}
-
-async function readAudio(card, state, time, radius, signal) {
-  const source = parseSource(state.href);
-  if (source.kind !== "bili") throw new Error("当前页面没有可分析的 B 站投稿");
-  const video = await metadata(card, signal, source);
-  const from = Math.max(0, time - radius);
-  const to = Math.min(state.duration, time + radius);
-  let window = audioCache.get(video.cid);
-  if (!window || window.start - 0.025 > from || window.start + window.samples.length / SAMPLE_RATE + 0.025 < to) {
-    window = await loadAudioWindow(video, time, state.duration, signal, radius);
-    if (radius <= MANUAL_REFERENCE_CONTEXT) {
-      audioCache.delete(video.cid);
-      audioCache.set(video.cid, window);
-      if (audioCache.size > 6) audioCache.delete(audioCache.keys().next().value);
-    }
-  }
-  signal.throwIfAborted();
-  const first = Math.max(0, Math.round((from - window.start) * SAMPLE_RATE));
-  const last = Math.round((to - window.start) * SAMPLE_RATE);
-  return {
-    card, state, source, video,
-    data: { id: card.id, time, start: window.start + first / SAMPLE_RATE, samples: window.samples.slice(first, last) }
-  };
-}
-
 function isCurrentTimeline(card, mapping, snapshot) {
   if (!mapping || !cards.includes(card) || mapping.key !== sourceKey(card.source)) return false;
   try {
-    const source = parseSource(snapshot.href);
-    return source.kind === "bili" && mapping.key === sourceKey(source);
+    return mapping.key === sourceKey(sourceAt(card, snapshot.href));
   } catch {
     return false;
   }
 }
 
 function monitoringContext() {
-  const reference = biliCards().find(card => card.id === referenceId);
+  const reference = videoCards().find(card => card.id === referenceId);
+  if (isLiveSource(reference?.source)) {
+    const mappingFor = card => {
+      const key = sourceKey(card.source);
+      let mapping = liveMappings.get(card);
+      if (mapping?.key !== key) {
+        mapping = { key };
+        liveMappings.set(card, mapping);
+      }
+      return mapping;
+    };
+    const targets = videoCards().filter(card => card !== reference).map(card => ({ card, mapping: mappingFor(card) }));
+    const speakerAllowed = continuousEnabled && targets.every(({ card }) => card.source.kind !== "youtube");
+    return { reference, referenceMapping: mappingFor(reference), targets, busy, live: true, speakerAllowed, isCurrent: isCurrentTimeline };
+  }
   if (!reference || timelineReference !== reference) return null;
   const referenceMapping = timelineResults.get(reference);
   if (!referenceMapping || referenceMapping.key !== sourceKey(reference.source)) return null;
   const targets = [...timelineResults].flatMap(([card, mapping]) =>
     card !== reference && cards.includes(card) && mapping.key === sourceKey(card.source) ? [{ card, mapping }] : []);
-  return { reference, referenceMapping, targets, busy, isCurrent: isCurrentTimeline };
+  const speakerAllowed = reference.source.kind !== "youtube" && targets.every(({ card }) => card.source.kind !== "youtube");
+  return { reference, referenceMapping, targets, busy, speakerAllowed, isCurrent: isCurrentTimeline };
 }
 
-function retimeContent(entry, shift) {
+function retimeContent(entry, shift, matched = false) {
   if (timelineResults.get(entry.card) !== entry.mapping || !isCurrentTimeline(entry.card, entry.mapping, entry.snapshot)) return false;
-  timelineResults.set(entry.card, { ...entry.mapping, offset: entry.mapping.offset + shift });
+  timelineResults.set(entry.card, { ...entry.mapping, offset: entry.mapping.offset + shift,
+    clockOnly: entry.mapping.clockOnly && !matched });
   return true;
 }
 
@@ -892,28 +777,62 @@ const speaker = createSpeakerMix({
 
 const follower = createContinuousSync({
   context: monitoringContext, send, monitor: createAudioMonitor, retime: retimeContent, status: setState,
-  reportDelay: setAudioDelay, changed: refreshMergedDanmaku, speaker
+  reportDelay: setAudioDelay, changed: refreshMergedDanmaku, speaker,
+  liveMatched(group, entry, baseline, shift) {
+    const { card, snapshot } = entry;
+    if (card.source.kind !== "bili" || !card.video?.cid || card.videoSource !== card.source.href) return;
+    const anchorTime = baseline.time + (snapshot.sampledAt - baseline.sampledAt) / 1000 * baseline.rate;
+    const offset = snapshot.time + shift * snapshot.rate - anchorTime;
+    const previous = timelineResults.get(card);
+    if (previous?.key === entry.mapping.key && Math.abs(previous.offset - offset) < 0.045) return;
+    timelineResults.set(card, { key: entry.mapping.key, cid: card.video.cid, duration: snapshot.duration,
+      href: snapshot.href, offset, anchorTime, rateRatio: 1 });
+    refreshMergedDanmaku();
+  },
+  liveSettled() {
+    if (liveRematchTimer) finishLiveRematch("当前各路音频已对齐。");
+  }
 });
+
+function finishLiveRematch(message) {
+  if (!liveRematchTimer) return;
+  clearTimeout(liveRematchTimer);
+  liveRematchTimer = undefined;
+  if (!continuousEnabled) follower.stop();
+  update();
+  if (message) notice(message);
+}
 
 async function synchronize(parts = new Map(), radius = AUTO_SEARCH_RADIUS) {
   if (busy) return;
+  if (isLiveSource(cards.find(card => card.id === referenceId)?.source)) {
+    if (videoCards().length < 2) return;
+    if (liveRematchTimer) finishLiveRematch();
+    if (!continuousEnabled) liveRematchTimer = setTimeout(() => finishLiveRematch("本次直播匹配结束，可开启持续同步继续追齐。"), 95000);
+    timelineResults.clear();
+    timelineReference = undefined;
+    follower.start();
+    update();
+    notice("正在匹配直播原声。直播只调倍速，请保持各路播放器正常播放。");
+    return;
+  }
   busy = true;
   const wide = radius === MANUAL_SEARCH_RADIUS;
   const run = { abort: new AbortController(), token: crypto.randomUUID(), continuous: continuousEnabled, radius };
   pendingSync = run;
   if (run.continuous) follower.stop();
   update();
-  notice(parts.size ? "分 P 已切换，正在自动同步…" : "正在读取各播放器的当前进度…");
+  notice(parts.size ? "视频来源或分 P 已更新，正在自动同步…" : "正在读取各播放器的当前进度…");
   const signal = AbortSignal.any([run.abort.signal, AbortSignal.timeout(wide ? 75000 : 36000)]);
   let transportSummary = "";
   try {
-    const videos = biliCards();
+    const videos = videoCards();
     const snapshots = (await Promise.all(videos.map(card => readSnapshot(card, parts.get(card), signal)))).filter(Boolean);
     signal.throwIfAborted();
     const baseline = snapshots.find(entry => entry.card.id === referenceId);
     if (!baseline) throw new Error("基准视频未就绪，请等播放器加载后重新同步。");
     const otherVideos = snapshots.filter(entry => entry !== baseline);
-    if (!otherVideos.length) throw new Error("至少需要两个已加载的 B 站播放器。");
+    if (!otherVideos.length) throw new Error("至少需要两个已加载的视频播放器。");
 
     const following = await Promise.all(otherVideos.map(entry => followTransport(entry, baseline.state.paused)));
     const followingCount = following.filter(entry => !entry.transportError).length;
@@ -930,8 +849,10 @@ async function synchronize(parts = new Map(), radius = AUTO_SEARCH_RADIUS) {
     if (baseline.state.seeking || candidates.length < 2) throw new Error("请等进度跳转完成后重新同步音频。");
 
     notice(transportSummary + `正在搜索当前进度前后 ${wide ? "3 分钟" : "5 秒"}的共同原声。`);
-    const access = await chrome.runtime.sendMessage({ type: "audio-access" });
-    if (!access?.ok) throw new Error("无法初始化 B 站音轨访问，请重载扩展");
+    if (candidates.some(({ card }) => card.source.kind === "bili")) {
+      const access = await chrome.runtime.sendMessage({ type: "audio-access" });
+      if (!access?.ok) throw new Error("无法初始化 B 站音轨访问，请重载扩展");
+    }
     const audio = await Promise.all(candidates.map(async entry => {
       try {
         const contextRadius = wide && entry === baseline ? MANUAL_REFERENCE_CONTEXT : radius;
@@ -940,40 +861,58 @@ async function synchronize(parts = new Map(), radius = AUTO_SEARCH_RADIUS) {
         return { ...entry, ...audio };
       } catch (error) {
         setState(entry.card, signal.aborted ? "读取音轨超时" : error.message, "warning");
-        return null;
+        return { ...entry, source: entry.card.source };
       }
     }));
-    const loaded = audio.filter(Boolean);
-    const reference = loaded.find(entry => entry.card === baseline.card);
-    if (!reference || loaded.length < 2) {
-      for (const entry of loaded) setState(entry.card, "音轨已读取");
-      throw new Error("基准或其他视频的音轨暂不可用，请查看控制面板中的提示。");
-    }
-
-    const targets = loaded.filter(entry => entry !== reference);
+    signal.throwIfAborted();
+    const reference = audio.find(entry => entry.card === baseline.card);
+    const targets = audio.filter(entry => entry !== reference);
+    const readable = targets.filter(entry => entry.data);
     setState(reference.card, `基准 · ${stateLabel}`);
-    notice("正在比较共同音频。");
-    const results = await analyze(reference.data, targets.map(entry => entry.data), radius, signal);
+    let results = [];
+    if (reference.data && readable.length) {
+      notice("正在比较共同音频。");
+      results = await analyze(reference.data, readable.map(entry => entry.data), radius, signal);
+    }
     const matches = [];
+    const clockMatches = new Map();
+    const canFollowClock = entry => run.continuous && continuousEnabled &&
+      (reference.source.kind === "youtube" || entry.source.kind === "youtube");
+    const followClock = entry => {
+      const elapsed = reference.state.paused ? 0 : (entry.state.sampledAt - reference.state.sampledAt) / 1000;
+      clockMatches.set(entry.card, { clockOnly: true, offset: entry.state.time - reference.state.time - elapsed * reference.state.rate,
+        anchorTime: reference.state.time, rateRatio: 1 });
+      setState(entry.card, "按当前进度跟随 · 等待原声匹配", "warning");
+    };
     for (const entry of targets) {
       const result = results.find(item => item.id === entry.card.id)?.match;
       if (result) matches.push({ ...entry, ...result, anchorTime: reference.data.time });
-      else setState(entry.card, entry.transportError || "未找到可信的共同音频", "warning");
+      else if (canFollowClock(entry)) followClock(entry);
+      else if (entry.data) setState(entry.card, entry.transportError || "未找到可信的共同音频", "warning");
     }
-    if (!matches.length) {
-      notice(transportSummary + "未找到可信的音频匹配，可先手动移到同一场景。", "warning");
+    if (!matches.length && !clockMatches.size) {
+      const message = !reference.data || !readable.length ? "音轨暂不可用，请查看各路提示。" : "未找到可信的音频匹配，可先手动移到同一场景。";
+      notice(transportSummary + message, "warning");
       return;
     }
 
-    notice("已找到共同音频，正在调整播放进度。");
-    const aligned = await applyMatches(reference, matches, run, signal);
+    if (matches.length) notice("已找到共同音频，正在调整播放进度。");
+    const aligned = matches.length ? await applyMatches(reference, matches, run, signal) : new Map();
     signal.throwIfAborted();
     const count = aligned.size;
-    if (count) saveTimelines(reference, targets, aligned);
+    for (const entry of matches) {
+      if (!aligned.has(entry.card) && canFollowClock(entry)) followClock(entry);
+    }
+    for (const [card, match] of clockMatches) aligned.set(card, match);
+    if (aligned.size) saveTimelines(reference, targets, aligned);
+    if (clockMatches.size) {
+      notice(`${count ? `已按原声对齐 ${count} 路。` : ""}${clockMatches.size} 路按当前进度跟随，等待可匹配的 YouTube 原声。`, "warning");
+      return;
+    }
     notice(count ? `已对齐 ${count} 个视频。${count < videos.length - 1 ? " 其余视频请查看控制面板中的提示。" : ""}` :
       transportSummary + "音频未能对齐，请查看控制面板中的提示。", count ? "success" : "warning");
   } catch (error) {
-    for (const card of biliCards()) {
+    for (const card of videoCards()) {
       const state = card.track.querySelector(".state");
       if (["读取音轨中…", "匹配音频中…"].includes(state.textContent)) setState(card, "同步已中止", "warning");
     }
@@ -990,15 +929,45 @@ async function synchronize(parts = new Map(), radius = AUTO_SEARCH_RADIUS) {
 function addAddress(address, reportError = message => notice(message, "warning")) {
   try {
     const card = add(parseSource(address));
-    if (continuousEnabled && card.source.kind === "bili") schedulePartSync(card);
+    if (continuousEnabled && isVideoSource(card.source)) schedulePartSync(card);
     save();
-    if (!busy) notice(card.source.kind === "bili" ? "视频已添加。在画面中播放后即可参与同步。" : "网页已添加。");
+    if (!busy) notice(isVideoSource(card.source) ? "视频已添加。在画面中播放后即可参与同步。" : "网页已添加。");
     return true;
   } catch (error) {
     reportError(error.message);
     return false;
   }
 }
+
+async function addLocalFiles(files, reopening) {
+  if (reopening && !cards.includes(reopening)) return;
+  const capacity = reopening ? 1 : MAX_CARDS - cards.length;
+  if (!capacity) throw new Error("最多可添加 4 路，请先移除一项");
+  for (const { file, handle } of files.slice(0, capacity)) {
+    if (!file.size) throw new Error("该文件没有视频数据");
+    const card = reopening || add(localSource(crypto.randomUUID(), file.name), undefined, file, handle);
+    if (reopening) {
+      card.fileHandle = handle;
+      setLocalFile(card, file);
+    }
+    save();
+    if (handle) rememberFile(card.source.id, handle).catch(() => {});
+    else if (reopening) forgetFile(card.source.id).catch(() => {});
+  }
+  if (quickAdd.matches(":popover-open")) quickAdd.hidePopover();
+  if (files.length > capacity) notice("最多可添加 4 路，已添加可用位置内的文件。", "warning");
+}
+
+function reportFileError(error) {
+  if (quickAdd.matches(":popover-open")) {
+    quickAddError.textContent = error.message;
+    quickAddError.hidden = false;
+  } else notice(error.message, "warning");
+}
+
+const selectLocalFiles = createLocalFilePicker({
+  localFileInput, localFileButtons, onFiles: addLocalFiles, onError: reportFileError
+});
 
 document.querySelector("#add-form").addEventListener("submit", event => {
   event.preventDefault();
@@ -1046,7 +1015,7 @@ syncButton.addEventListener("click", () => {
     changedParts.clear();
     if (pendingSync?.continuous) {
       pendingSync.abort.abort();
-      for (const card of biliCards()) {
+      for (const card of videoCards()) {
         send(card, "cancel-follow", { followToken: pendingSync.token }).catch(() => {});
       }
     }
@@ -1085,12 +1054,12 @@ for (const button of layoutButtons) {
   });
 }
 try {
-  const saved = JSON.parse(localStorage.getItem(SAVED_KEY) || "{}");
+  const saved = readWorkspace();
   for (const [index, source] of (saved.sources || []).slice(0, MAX_CARDS).entries()) {
-    try { add(parseSource(source), saved.free?.[index]); } catch { /* Skip invalid saved addresses. */ }
+    try { add(restoreSource(source), saved.free?.[index]); } catch { /* Skip invalid saved sources. */ }
   }
   const previous = cards[saved.reference];
-  if (previous?.source.kind === "bili") referenceId = previous.id;
+  if (isVideoSource(previous?.source)) referenceId = previous.id;
   focusId = cards[saved.focus]?.id || focusId;
   cropLayout.restore(saved.crop, saved.layout === "crop");
   layout = ["focus", "free", "crop"].includes(saved.layout) ? saved.layout : "grid";

@@ -2,6 +2,11 @@ html[data-tongmu-embedded] #bilibili-player video {
   object-fit: contain !important;
 }
 
+html[data-tongmu-live] video { object-fit: contain !important; }
+
+body.local-player { margin: 0; overflow: hidden; background: black; }
+.local-player video { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+
 [data-tongmu-cursor="idle"], [data-tongmu-cursor="idle"] * { cursor: none !important; }
 [data-tongmu-cursor="drag"], [data-tongmu-cursor="drag"] * { cursor: move !important; }
 

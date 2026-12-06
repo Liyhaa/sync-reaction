@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "同幕 · B站 Reaction 同步器",
-  "version": "0.8.0",
-  "description": "在同一页面观看多个 B 站 Reaction 视频，并按共同音频对齐播放进度。",
+  "version": "1.0.0",
+  "description": "在同一页面观看 B 站、YouTube 和本地视频，并同步多路播放。",
   "minimum_chrome_version": "120",
   "action": {
     "default_title": "打开同幕",
@@ -25,19 +25,24 @@
     "https://api.bilibili.com/*",
     "https://www.bilibili.com/*",
     "https://*.bilivideo.com/*",
-    "https://*.bilivideo.cn/*"
+    "https://*.bilivideo.cn/*",
+    "https://www.youtube.com/*"
   ],
   "content_scripts": [
     {
-      "matches": ["https://www.bilibili.com/video/*"],
-      "js": ["player.js", "free-player.js"],
+      "matches": [
+        "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/blackboard/live/live-activity-player.html*",
+        "https://www.youtube.com/embed/*"
+      ],
+      "js": ["adapters/player-profile.js", "player.js", "free-player.js"],
       "css": ["player.css"],
       "run_at": "document_start",
       "all_frames": true
     },
     {
       "matches": ["https://www.bilibili.com/video/*"],
-      "js": ["danmaku-player.js"],
+      "js": ["danmaku/player.js"],
       "world": "MAIN",
       "run_at": "document_start",
       "all_frames": true
@@ -45,11 +50,11 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["playback-audio-worklet.js"],
-      "matches": ["https://www.bilibili.com/*"]
+      "resources": ["audio/playback-audio-worklet.js"],
+      "matches": ["https://www.bilibili.com/*", "https://www.youtube.com/*"]
     }
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; frame-src https: http:;"
+    "extension_pages": "script-src 'self'; object-src 'self'; frame-src 'self' https: http:;"
   }
 }

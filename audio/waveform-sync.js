@@ -1,4 +1,4 @@
-import { SAMPLE_RATE } from "./media.js";
+import { SAMPLE_RATE } from "./settings.js";
 
 const WINDOW_SAMPLES = Math.round(0.32 * SAMPLE_RATE);
 const SEARCH_SAMPLES = Math.round(0.012 * SAMPLE_RATE);

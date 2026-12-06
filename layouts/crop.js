@@ -1,4 +1,5 @@
-import { fitCenteredBox } from "./free-layout.js";
+import { fitCenteredBox } from "./free.js";
+import { isLiveSource, isVideoSource } from "../sources.js";
 
 const FULL_FRAME = [0, 0, 1, 1];
 const SELECTION_CORNERS = ["nw", "ne", "sw", "se"];
@@ -19,7 +20,7 @@ function validRegion(region, count, base) {
     box && [box.x, box.y, box.width].every(Number.isFinite) && box.width > 0;
 }
 
-export function createCropLayout(stage, cards, { requestPicture, changed }) {
+export function createCropLayout(stage, cards, { requestPicture, remove, changed }) {
   const layer = document.querySelector("#crop-layer");
   const backdrop = document.querySelector("#crop-backdrop");
   const preview = document.querySelector("#crop-preview");
@@ -46,7 +47,7 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
     : [];
 
   function selectable() {
-    return cards.length > 0 && cards.every(card => card.source.kind === "bili");
+    return cards.length > 0 && cards.every(card => isVideoSource(card.source));
   }
 
   function validSaved(state) {
@@ -78,7 +79,7 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
   }
 
   function prompt(message) {
-    status.textContent = message;
+    if (status.textContent !== message) status.textContent = message;
     status.hidden = !message;
   }
 
@@ -133,7 +134,7 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
       }
     }
     for (const [source, stream] of streams) {
-      if (needed.has(source)) continue;
+      if (needed.has(source) && stream.card === cards[source]) continue;
       clearTimeout(stream.timer);
       streams.delete(source);
     }
@@ -194,9 +195,9 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
     }
   }
 
-  function update(enabled) {
+  function update(enabled, busy) {
     if (!enabled) draft = undefined;
-    if (restoring && cards.every((card, index) => card.pictureReady || saved.hidden.includes(index))) restoring = false;
+    if (restoring && cards.every((card, index) => card.pictureReady || card.pictureUnavailable || saved.hidden.includes(index))) restoring = false;
     const nextPhase = !enabled ? undefined : !selectable() ? "unavailable" :
       saved ? restoring ? "restoring" : "complete" : draft ? "select" : "base";
     const nextInspected = nextPhase === "select" ? draft.queue[draft.step] : undefined;
@@ -220,18 +221,20 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
       confirm.hidden = undo.hidden = phase !== "select";
       backdrop.hidden = phase !== "select" && phase !== "complete";
       stage.dataset.cropPhase = phase || "";
-      if (phase === "base") prompt("选择基底视频。基底将自动设为同步基准。");
-      else if (phase === "restoring") prompt("播放器就绪后自动恢复裁切布局。");
+      if (phase === "restoring") prompt("播放器就绪后自动恢复裁切布局。");
       else if (phase === "select") {
         selectionPrompt("正在读取画面。如未开始播放，可先点击播放器");
         showOutlines();
-      } else if (phase === "unavailable" && cards.length) prompt("裁切布局需要 B 站视频，请先移除普通网页。");
+      } else if (phase === "unavailable" && cards.length) prompt("裁切布局需要视频来源，请先移除普通网页。");
       else prompt("");
       renderTiles();
       for (const stream of streams.values()) clearTimeout(stream.timer);
       streams.clear();
       reconcileStreams();
     }
+    if (phase === "base") prompt(cards.some(card => isLiveSource(card.source))
+      ? "选择基底视频。同步基准可在控制面板中从直播来源里选择。" : "选择基底视频。基底将自动设为同步基准。");
+    for (const { close } of tiles.values()) close.disabled = busy;
     resize();
   }
 
@@ -243,23 +246,61 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
       const queue = cards.map((_, source) => source).filter(source => source !== index);
       draft = { base: index, queue, step: 0, regions: [] };
       if (!queue.length) finish();
-      else changed();
+      changed();
     });
   }
 
   function finish() {
     saved = { base: draft.base, regions: draft.regions, hidden: [], baseWindow: {} };
     draft = undefined;
-    changed();
   }
 
-  function sourceListChanged() {
+  function resetLayout() {
     saved = draft = undefined;
     restoring = false;
   }
 
+  function removeSource(index) {
+    if (!cards.length) {
+      resetLayout();
+      return;
+    }
+    const state = saved || draft;
+    if (!state) return;
+
+    const reindex = source => source > index ? source - 1 : source;
+    if (saved) saved.hidden = saved.hidden.filter(source => source !== index).map(reindex);
+    if (state.base === index) {
+      state.base = Math.max(0, cards.findIndex((_, source) => !saved?.hidden.includes(source)));
+      if (saved) {
+        saved.hidden = saved.hidden.filter(source => source !== state.base);
+        saved.baseWindow = {};
+      }
+    } else {
+      state.base = reindex(state.base);
+    }
+
+    state.regions = state.regions.filter(region => {
+      if (region.source === index) return false;
+      region.source = reindex(region.source);
+      return region.source !== state.base;
+    });
+
+    if (draft) {
+      const keep = source => source !== index && reindex(source) !== state.base;
+      draft.step = draft.queue.slice(0, draft.step).filter(keep).length;
+      draft.queue = draft.queue.filter(keep).map(reindex);
+      if (draft.step === draft.queue.length) finish();
+      inspected = undefined;
+    }
+    if (phase === "complete") {
+      renderTiles();
+      reconcileStreams();
+    }
+  }
+
   reset.addEventListener("click", () => {
-    sourceListChanged();
+    resetLayout();
     changed();
   });
   undo.addEventListener("click", () => {
@@ -271,7 +312,7 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
   confirm.addEventListener("click", () => {
     if (!draft || confirm.disabled) return;
     if (++draft.step === draft.queue.length) finish();
-    else changed();
+    changed();
   });
 
   function previewPoint(event) {
@@ -344,30 +385,24 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
   }
 
   function renderTiles() {
-    for (const tile of tiles.values()) tile.element.remove();
-    tiles.clear();
-    if (phase !== "complete") return;
-    for (const region of saved.regions) {
-      if (!saved.hidden.includes(region.source)) addTile(region);
+    const visible = new Set(phase === "complete"
+      ? saved.regions.filter(region => !saved.hidden.includes(region.source)) : []);
+    for (const [region, tile] of tiles) {
+      if (visible.has(region)) continue;
+      tiles.delete(region);
+      tile.element.remove();
     }
+    for (const region of visible) if (!tiles.has(region)) addTile(region);
   }
 
   function addTile(region) {
+    const card = cards[region.source];
     const element = document.querySelector("#crop-tile").content.firstElementChild.cloneNode(true);
     const canvas = element.querySelector("canvas");
     const close = element.querySelector(".window-close");
     const resizeHandle = element.querySelector(".resize-corner");
-    close.setAttribute("aria-label", `关闭 ${cards[region.source].frame.title} 的所有裁切窗口`);
-    close.addEventListener("click", () => {
-      saved.hidden.push(region.source);
-      for (const [candidate, tile] of tiles) {
-        if (candidate.source !== region.source) continue;
-        tile.element.remove();
-        tiles.delete(candidate);
-      }
-      reconcileStreams();
-      changed();
-    });
+    close.setAttribute("aria-label", `移除视频源 ${card.frame.title}`);
+    close.addEventListener("click", () => remove(card));
     let gesture;
     element.addEventListener("pointerdown", event => {
       if (event.button !== 0 || gesture || close.contains(event.target)) return;
@@ -408,13 +443,13 @@ export function createCropLayout(stage, cards, { requestPicture, changed }) {
     for (const type of ["contextmenu", "wheel"]) {
       element.addEventListener(type, event => event.preventDefault(), { passive: false });
     }
-    tiles.set(region, { element, canvas, context: canvas.getContext("2d", { alpha: false }) });
+    tiles.set(region, { element, canvas, close, context: canvas.getContext("2d", { alpha: false }) });
     layer.append(element);
   }
 
   new ResizeObserver(resize).observe(stage);
   return {
-    update, resize, attach, base, readyBase, followers, sourceListChanged,
+    update, resize, attach, base, readyBase, followers, resetLayout, removeSource,
     baseWindow: () => readyBase() ? saved.baseWindow : undefined,
     interactive: card => (phase === "select" && card === cards[inspected]) || card === readyBase() ||
       phase === "unavailable" || phase === "restoring",

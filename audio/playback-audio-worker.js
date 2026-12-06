@@ -1,9 +1,11 @@
 import { fingerprint, playbackAudioShift } from "./align.js";
-import { AUTO_SEARCH_RADIUS, SAMPLE_RATE } from "./media.js";
+import { AUTO_SEARCH_RADIUS, SAMPLE_RATE } from "./settings.js";
 import { refineWaveformShift } from "./waveform-sync.js";
+import { matchLiveWaveform } from "./live-waveform.js";
 
 const LIVE_RADIUS = 0.65;
 const HISTORY_SECONDS = AUTO_SEARCH_RADIUS + 2.5;
+const LIVE_HISTORY_SECONDS = 10;
 const LIVE_HOP = SAMPLE_RATE / 100;
 const tracks = new Map();
 
@@ -18,14 +20,14 @@ function ingest({ id, stream, frame, startAt, samples }) {
   }
   track.next = frame + samples.length;
   track.chunks.push({ frame, samples });
-  while (track.chunks[0].frame < track.next - SAMPLE_RATE * HISTORY_SECONDS) track.chunks.shift();
+  while (track.chunks[0].frame + track.chunks[0].samples.length <= track.next - SAMPLE_RATE * LIVE_HISTORY_SECONDS) track.chunks.shift();
 }
 
 function endOf(track) {
   return track.origin / 1000 + track.next / SAMPLE_RATE;
 }
 
-function features(track, from, to, hop) {
+function audioWindow(track, from, to) {
   const first = Math.max(track.chunks[0].frame, Math.round((from - track.origin / 1000) * SAMPLE_RATE));
   const last = Math.min(track.next, Math.round((to - track.origin / 1000) * SAMPLE_RATE));
   if (last - first < SAMPLE_RATE * 2.25) return;
@@ -35,7 +37,13 @@ function features(track, from, to, hop) {
     const end = Math.min(chunk.frame + chunk.samples.length, last);
     if (start < end) samples.set(chunk.samples.subarray(start - chunk.frame, end - chunk.frame), start - first);
   }
-  return { start: track.origin / 1000 + first / SAMPLE_RATE, samples, fingerprint: fingerprint(samples, true, hop) };
+  return { start: track.origin / 1000 + first / SAMPLE_RATE, samples };
+}
+
+function features(track, from, to, hop) {
+  const window = audioWindow(track, from, to);
+  if (window) window.fingerprint = fingerprint(window.samples, true, hop);
+  return window;
 }
 
 function matchHistory(left, right, time) {
@@ -53,7 +61,7 @@ self.onmessage = ({ data }) => {
     ingest(data);
     return;
   }
-  const { reference, targets, keep, now } = data;
+  const { reference, targets, keep, now, live } = data;
   for (const id of tracks.keys()) if (!keep.includes(id)) tracks.delete(id);
   const baseline = tracks.get(reference.id);
   const results = [];
@@ -67,6 +75,7 @@ self.onmessage = ({ data }) => {
     const time = end - 1.81;
     const left = features(baseline, end - 3.65, end, LIVE_HOP);
     let history;
+    let waveformHistory;
     for (const { target, track } of ready) {
       const right = features(track, end - 3.65, end, LIVE_HOP);
       const shift = left && right && playbackAudioShift(left, right, time, LIVE_RADIUS);
@@ -84,6 +93,12 @@ self.onmessage = ({ data }) => {
         history ??= features(baseline, end - HISTORY_SECONDS, end);
         const match = matchHistory(history, features(track, end - HISTORY_SECONDS, end), end - 1.25);
         if (match) results.push({ id: target.id, ...match });
+        else if (live) {
+          waveformHistory ??= audioWindow(baseline, end - LIVE_HISTORY_SECONDS, end);
+          const targetWindow = audioWindow(track, end - LIVE_HISTORY_SECONDS, end);
+          const measured = waveformHistory && targetWindow && matchLiveWaveform(waveformHistory, targetWindow, AUTO_SEARCH_RADIUS + 2);
+          if (Number.isFinite(measured)) results.push({ id: target.id, shift: measured, at: end * 1000, wide: true });
+        }
       }
     }
   }

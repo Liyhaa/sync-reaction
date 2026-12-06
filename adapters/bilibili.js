@@ -1,42 +1,19 @@
-export const AUTO_SEARCH_RADIUS = 5;
-export const MANUAL_SEARCH_RADIUS = 180;
-export const SAMPLE_RATE = 8000;
+import { SAMPLE_RATE } from "../audio/settings.js";
 
-async function biliApi(path, params, signal) {
-  const url = new URL(path, "https://api.bilibili.com");
-  url.search = new URLSearchParams(params);
-  const response = await fetch(url, { signal, credentials: "omit" });
-  if (!response.ok) throw new Error(`B 站接口暂不可用（HTTP ${response.status}）`);
-  const { code, data, message } = await response.json();
-  if (code !== 0 || !data) throw new Error(message || "无法读取 B 站视频信息");
-  return data;
-}
+export const BILIBILI_ID = /^(BV[0-9A-Za-z]{10}|av\d+)$/i;
 
-export function parseSource(value) {
-  const input = value.trim();
-  if (!input) throw new Error("请输入视频链接");
-  const id = /^(BV[0-9A-Za-z]{10}|av\d+)$/i.exec(input)?.[0];
-  let url;
-  try {
-    const address = id ? "https://www.bilibili.com/video/" + id : input;
-    url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(address) ? address : "https://" + address);
-  } catch {
-    throw new Error("请输入有效的网页地址或 B 站 BV 号");
-  }
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
-    throw new Error("请输入 HTTP 或 HTTPS 网页地址");
-  }
+export function parseBilibiliSource(url) {
   const isBili = /^(?:[a-z0-9-]+\.)*bilibili\.com$/i.test(url.hostname);
   const videoId = isBili && /^\/video\/(BV[0-9A-Za-z]{10}|av\d+)(?:\/|$)/i.exec(url.pathname)?.[1];
   const playerUrl = url.hostname === "player.bilibili.com" && url.pathname === "/player.html";
   if (!videoId && !playerUrl) {
     if (url.hostname === "b23.tv") throw new Error("请打开短链并粘贴浏览器地址栏里的 B 站视频链接");
-    return { kind: "web", href: url.href, title: url.hostname };
+    return;
   }
   const fromPlayer = url.searchParams.get("bvid") ||
     (url.searchParams.get("aid") && "av" + url.searchParams.get("aid"));
   const rawId = videoId || fromPlayer;
-  if (!rawId || !/^(BV[0-9A-Za-z]{10}|av\d+)$/i.test(rawId)) {
+  if (!rawId || !BILIBILI_ID.test(rawId)) {
     throw new Error("请选择包含 BV 号或 AV 号的 B 站投稿");
   }
   const partParam = url.searchParams.get("p") || url.searchParams.get("page");
@@ -62,7 +39,17 @@ export function sourceForPart(source, part) {
   url.searchParams.delete("t");
   url.searchParams.delete("p");
   if (part > 1) url.searchParams.set("p", part);
-  return parseSource(url.href);
+  return parseBilibiliSource(url);
+}
+
+async function biliApi(path, params, signal) {
+  const url = new URL(path, "https://api.bilibili.com");
+  url.search = new URLSearchParams(params);
+  const response = await fetch(url, { signal, credentials: "omit" });
+  if (!response.ok) throw new Error(`B 站接口暂不可用（HTTP ${response.status}）`);
+  const { code, data, message } = await response.json();
+  if (code !== 0 || !data) throw new Error(message || "无法读取 B 站视频信息");
+  return data;
 }
 
 export async function getVideo(source, signal) {
@@ -89,7 +76,7 @@ function byteRange(value) {
   return { start, end };
 }
 
-export function parseSegmentIndex(buffer, fileOffset) {
+function parseSegmentIndex(buffer, fileOffset) {
   const view = new DataView(buffer);
   const uint = offset => view.getUint32(offset);
   let position = 0;

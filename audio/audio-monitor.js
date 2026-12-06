@@ -3,7 +3,7 @@ function streamOf({ documentId, href, seekCount }) {
 }
 
 export function createAudioMonitor(signal, token) {
-  const worker = new Worker("playback-audio-worker.js", { type: "module" });
+  const worker = new Worker(new URL("./playback-audio-worker.js", import.meta.url), { type: "module" });
   let resolveMeasurement;
   let closed = false;
 
@@ -31,7 +31,7 @@ export function createAudioMonitor(signal, token) {
       worker.postMessage({ id: card.id, stream: streamOf(data), frame: data.frame, startAt: data.startAt,
         samples: data.samples }, [data.samples.buffer]);
     },
-    async measure(reference, baseline, entries, cards) {
+    async measure(reference, baseline, entries, cards, live = false) {
       if (closed || resolveMeasurement) return new Map();
       const results = await new Promise(resolve => {
         resolveMeasurement = resolve;
@@ -39,6 +39,7 @@ export function createAudioMonitor(signal, token) {
           reference: { id: reference.id, stream: streamOf(baseline) },
           targets: entries.map(({ card, snapshot, wide }) => ({ id: card.id, stream: streamOf(snapshot), wide })),
           keep: cards.map(card => card.id),
+          live,
           now: performance.timeOrigin + performance.now()
         });
       });

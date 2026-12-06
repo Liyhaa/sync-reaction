@@ -1,4 +1,4 @@
-import { AUTO_SEARCH_RADIUS, MANUAL_SEARCH_RADIUS, SAMPLE_RATE } from "./media.js";
+import { AUTO_SEARCH_RADIUS, MANUAL_SEARCH_RADIUS, SAMPLE_RATE } from "./settings.js";
 
 const FFT_SIZE = 512;
 const HOP = 160;

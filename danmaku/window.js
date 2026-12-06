@@ -1,3 +1,5 @@
+import { toReferenceTime, toVideoTime } from "../audio/timeline.js";
+
 export const MERGE_WINDOW_SECONDS = 120;
 
 export async function mergedDanmakuWindow(sources, segment, read) {
@@ -22,4 +24,3 @@ export async function mergedDanmakuWindow(sources, segment, read) {
     loaded: loaded.length
   };
 }
-import { toReferenceTime, toVideoTime } from "./timeline.js";

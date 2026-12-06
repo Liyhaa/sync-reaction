@@ -85,9 +85,10 @@
     </div>
   </div>
   <form class="quick-add" id="quick-add" popover aria-label="快速添加视频或网页">
-    <label for="quick-source" class="sr-only">网址或 BV 号</label>
-    <input class="source-input" id="quick-source" required autofocus placeholder="输入网址或 BV 号" autocomplete="off" spellcheck="false">
+    <label for="quick-source" class="sr-only">B 站或 YouTube 链接、BV 号或网址</label>
+    <input class="source-input" id="quick-source" required autofocus placeholder="B 站或 YouTube 链接、BV 号或网址" autocomplete="off" spellcheck="false">
     <button class="button add" type="submit">确认</button>
+    <button class="button local-file-button" type="button">选择本地视频</button>
     <div class="feedback" id="quick-add-error" role="alert" data-tone="warning" hidden></div>
   </form>
   <aside class="controls" id="controls" aria-labelledby="studio-title" hidden>
@@ -98,8 +99,9 @@
     </header>
     <form id="add-form">
       <label for="source" class="sr-only">添加视频或网页</label>
-      <input class="source-input" id="source" required placeholder="粘贴 B 站视频链接、BV 号或网页地址" autocomplete="off" spellcheck="false">
+      <input class="source-input" id="source" required placeholder="B 站或 YouTube 链接、BV 号或网址" autocomplete="off" spellcheck="false">
       <button class="button add" type="submit"><span aria-hidden="true">＋</span> 添加</button>
+      <button class="button local-file-button" type="button">本地视频</button>
     </form>
     <div class="feedback" id="merge-status" role="status" hidden></div>
     <div class="feedback" id="speaker-status" role="status" hidden></div>
@@ -108,9 +110,11 @@
   </aside>
   <div class="toast" id="toast" aria-hidden="true" hidden></div>
   <div class="sr-only" id="announcements" role="status" aria-live="polite"></div>
+  <input id="local-file-input" type="file" accept="video/*,.mkv,.m4v,.mov,.ogv" multiple hidden>
   <template id="card">
     <article class="card">
       <div class="screen">
+        <button class="button reopen-file" type="button" hidden>重新打开本地视频</button>
         <div class="web-hover-probe" aria-hidden="true" hidden></div>
         <button class="focus-card" type="button" hidden><span>放大</span></button>
         <button class="focus-card crop-base-choice" type="button" hidden><span>设为基底</span></button>
@@ -148,7 +152,7 @@
   <template id="crop-tile">
     <div class="crop-tile">
       <canvas></canvas>
-      <button class="window-close" type="button" title="关闭该源的裁切窗口">
+      <button class="window-close" type="button" title="移除视频源">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <path d="m6 6 12 12M18 6 6 18"/>
         </svg>
@@ -164,6 +168,7 @@
           <span class="author"></span>
         </div>
         <div class="card-actions">
+          <button class="reopen-file" type="button" hidden>重新打开文件</button>
           <button class="page-view" type="button" aria-pressed="false" hidden>网页</button>
           <a class="external" target="_blank" rel="noopener noreferrer" aria-label="在新标签页打开原网页" title="在新标签页打开原网页">↗</a>
           <button class="remove" type="button" aria-label="移除" title="移除">×</button>

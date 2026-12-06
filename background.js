@@ -61,9 +61,27 @@ function addFromContextMenu(info, tab) {
 chrome.contextMenus.onClicked.addListener(addFromContextMenu);
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.url !== DASHBOARD_URL || message?.type !== "audio-access") {
-    return;
+  if (sender.url !== DASHBOARD_URL) return;
+  if (message?.type === "youtube-embed") {
+    chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [2],
+      addRules: [{
+        id: 2,
+        condition: {
+          initiatorDomains: [chrome.runtime.id],
+          requestDomains: ["www.youtube.com"],
+          urlFilter: "|https://www.youtube.com/embed/",
+          resourceTypes: ["sub_frame"]
+        },
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [{ header: "referer", operation: "set", value: `https://${chrome.runtime.id}/` }]
+        }
+      }]
+    }).then(() => reply({ ok: true }), () => reply({ ok: false }));
+    return true;
   }
+  if (message?.type !== "audio-access") return;
   chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [1],
     addRules: [{

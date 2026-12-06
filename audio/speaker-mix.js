@@ -44,8 +44,9 @@ export function createSpeakerMix({ send, status, failed }) {
   }
 
   function clear(token) {
-    if (session?.group?.token === token) {
+    if (session && (session.group?.token === token || session.nativeToken === token)) {
       detach(session);
+      session.nativeToken = undefined;
       status("等待持续同步恢复…");
     }
   }
@@ -57,10 +58,10 @@ export function createSpeakerMix({ send, status, failed }) {
     status("等待同步音轨…");
     try {
       const context = state.context = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
-      state.worker = new Worker("shared-audio-worker.js", { type: "module" });
+      state.worker = new Worker(new URL("./shared-audio-worker.js", import.meta.url), { type: "module" });
       state.worker.onmessage = ({ data }) => receive(state, data);
       state.worker.onerror = () => fail(state, "音频消重中断，已恢复播放器原声。");
-      await Promise.all([context.resume(), context.audioWorklet.addModule("speaker-playout.js")]);
+      await Promise.all([context.resume(), context.audioWorklet.addModule(new URL("./speaker-playout.js", import.meta.url))]);
       if (session !== state) return;
       state.node = new AudioWorkletNode(context, "tongmu-speaker-playout", { outputChannelCount: [2] });
       state.node.onprocessorerror = () => fail(state, "音频输出中断，已恢复播放器原声。");
@@ -77,6 +78,15 @@ export function createSpeakerMix({ send, status, failed }) {
     const state = session;
     if (!state?.node || !group?.targets.length) return;
     if (document.hidden || group.busy) return;
+    if (group.speakerAllowed === false) {
+      if (state.nativeToken !== token) {
+        detach(state);
+        state.nativeToken = token;
+        status("含 YouTube 的同步组使用播放器原声。");
+      }
+      return;
+    }
+    state.nativeToken = undefined;
     const cards = [group.reference, ...group.targets.map(({ card }) => card)];
     const current = state.group;
     if (current?.token === token && cards.length === current.cards.length &&
